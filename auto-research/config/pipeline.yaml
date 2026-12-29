@@ -1,0 +1,183 @@
+# FMC (Fucking MobiCom) v1.0 Auto-Research Pipeline Configuration
+
+project:
+  name: fmc
+  display_name: "FMC (Fucking MobiCom)"
+  version: "1.0"
+  release_date: "2026-12-30"
+  legacy_dir_name: "mobile-agent-auto-research"
+  bridge_bin_dir: "../research-bridge/bin"
+  default_discovery_route: "route_a"
+  backup_discovery_routes: ["route_b", "route_c"]
+  verification_mode: "server_gpu_only"          # Automated screening/pilot runs on GPU servers; optional edge validation at most on Jetson (NO phone/human study)
+  codebook_v3_path: "/Users/fangmumu/Library/Mobile Documents/com~apple~CloudDocs/PHD/paper-library/analysis/unified_innovation_600/codebook_v3.md"
+
+phd_research_scope:
+  umbrella: "On-device Adaptation (AI pipeline + Mobile constraints; Objects: data + model -> agent)"
+  reference_systems: ["Data Juicer", "Ropedia"]
+  operations_matrix:
+    data_collection:
+      existing_work:
+        - "Latency: Kollect* [UbiComp27] (first-author)"
+        - "XXX: data collection for robots [prep]"
+      open_opportunities: "Active/selective data collection & curation for on-device agents/robots under mobile latency, memory, bandwidth, or privacy constraints"
+    memory_management:
+      existing_work:
+        - "Latency: RunFerence* [MobiSys27 submit] (first-author)"
+      open_opportunities: "Agent memory/context/tool-memory management under mobile Memory, Storage, Isolation/Trust, or Continual-Update constraints"
+    model_adaptation:
+      existing_work:
+        - "Latency: AdaShadow* [SenSys24, TMC26] (first-author)"
+        - "Memory: TaskIT* [CVPR26, TMC major prep] (first-author)"
+      open_opportunities: "On-device continual/personalization/agent model adaptation under new mobile constraints or agentic feedback loops"
+  scope_policy:
+    prioritize_core_operations: true            # core_data_collection | core_memory_management | core_model_adaptation
+    allow_adjacent_agent_systems: true          # Allowed if exceptionally sharp & tagged `adjacent_agent_systems`
+    block_out_of_scope: true                    # Mechanically reject `out_of_scope` ideas in Stage 1C guard
+
+models:
+  orchestrator:
+    surface: "antigravity_main_window"
+    model: "gemini-4-neon-xhigh"
+  strategist:
+    command: "agy-strategist"
+    model: "gemini-4-carbon-high"               # Primary strategist default; auto-falls back to medium on timeout
+    fallback_model: "gemini-4-carbon-medium"
+    high_model: "gemini-4-carbon-high"
+    debug_model: "gemini-4-carbon-low"
+    process_lock: "../research-bridge/.agy_cli.lock"
+  gatekeeper:
+    command: "agy-gatekeeper"
+    backend: "claude-code-cli"
+    claude_bin: "/opt/homebrew/bin/claude"
+    model: "claude-opus-5-6"
+    effort: "high"
+    debug_model: "claude-opus-5-6"
+    debug_effort: "low"
+    env_overrides: ["CLAUDE_BIN", "CLAUDE_GATEKEEPER_MODEL", "CLAUDE_GATEKEEPER_EFFORT"]
+    max_input_chars: 55000
+    process_lock: "../research-bridge/.claude_cli.lock"
+    allowed_gates:
+      - "stage1c_screen"                        # Batch full-card two-question Deletion Test + MECH protection + verifiability
+      - "spec_fairness"                         # On-demand ONLY (new protocol or fairness dispute; routine checks in check_run_guards.py)
+      - "r1_to_r2"                              # PROCEED / REVISE / PIVOT / DOWNGRADE_TMC / DISCARD + hard constraints
+      - "final_triage"                          # Final MobiCom / UbiComp / TMC / Discard tier verdict
+      - "tiebreak"                              # Deadlock arbitration after max audit rounds
+    enable_stage5_method_polish: true           # Post-win Method storyline tightening (only after paper selection)
+  worker:
+    command: "codex-worker"
+    model: "gpt-6.3-astra"
+    effort: "max"                               # Default Max reasoning effort for coding/execution
+    streaming_session_persist: true
+    remote_job_runner: "scripts/remote_job.py"
+  auditor:
+    command: "codex-auditor"
+    model: "gpt-6.3-astra"
+    routine_effort: "max"                       # Default Max across precheck & kill_check
+    postcheck_effort: "max"                     # Default Max for postcheck & final main-table audits
+    final_effort: "max"
+    snapshot_isolation: true
+    max_precheck_rounds: 1                      # 1-round primary precheck + version-bound re-check on open P0s only
+    max_postcheck_rounds: 2                     # Round > 2 returns exit 3 -> Opus tiebreak
+    bounded_kill_audit_phase: "kill_check"      # Fast stop-validity audit for KILLED routes
+
+route_a_sources:
+  ccf_a_core_ai:
+    - NeurIPS
+    - ICML
+    - ICLR
+    - AAAI
+    - ACL
+    - CVPR
+    - ICCV
+  ccf_a_agent_ir_mm:
+    - KDD
+    - SIGIR
+    - WWW
+    - ACM MM
+  strict_accepted_only: true                    # Reject under review / submitted / workshop / findings
+  verify_github_code: true                      # Verify GitHub repo exists & has actual source code
+  min_github_stars: 20                          # Only source open-source papers with >= 20 GitHub stars
+  primary_topics:
+    - "agent memory"
+    - "memory management"
+    - "LLM agent"
+    - "mobile agent"
+    - "GUI agent"
+    - "on-device adaptation"
+    - "test-time adaptation"
+    - "LoRA adaptation"
+    - "data collection"
+    - "data curation"
+    - "tool use agent"
+    - "context management"
+    - "on-device LLM"
+    - "on-device VLM"
+  require_open_source_code: true
+  dedup_policy: "mobile_lightweight_hard_collision_only"
+
+ideation_rules:
+  independent_dual_brainstorm: true
+  zero_priming_source_brief: true               # Enforced by check_run_guards --mode source_brief
+  min_steady_ideas_per_source: 2
+  min_wildcard_ideas_per_source: 2
+  send_all_unranked_cards_to_stage1c: true      # Never pre-filter into top-6 summaries before Opus
+  require_two_question_deletion_test: true
+  require_mobile_design_space_richness: true    # Kill single reward/loss tweaks & thin 10-line rule-solvable pruning
+  protect_principled_mech: true
+  defer_non_server_verifiable_ideas: true       # Mark needs_device / needs_user_study as DEFER_NOT_SERVER_VERIFIABLE
+  require_opus_stage1c_screen: true
+  stage1c_model: "claude-opus-5-6"
+  stage1c_effort: "high"
+
+evidence_rules:
+  unique_stage_orchestrator: "scripts/advance_stage.py"
+  require_precheck_pass_sha256_match: true
+  require_pilot_3in1_gate: true                 # Hygiene cleanup + untruncated bottleneck_exists + deadliest trivial baseline
+  iso_budget_tolerance_frac: 0.10               # Max +-10% byte/budget gap when reporting accuracy delta
+  forbid_analytic_only_mobicom_latency: true
+  require_task_level_metric_non_pilot: true
+  one_shot_heldout_test_split: true             # Enforced via trace_ledger.json
+  auto_record_killed_to_negatives: true
+  block_hype_words_in_checkpoint: true
+
+tracks_and_tiers:
+  top_tracks:
+    UbiComp:
+      focus: "Human-in-the-loop / user-perceived UX metrics (wait time, confirmation rounds, effort, privacy)"
+      reference_papers: ["Kollect"]
+    MobiCom:
+      focus: "Mobile/Agent system efficiency metrics (measured GPU latency, peak memory/KV bytes, throughput, scheduling)"
+      reference_papers: ["AdaShadow", "TaskIT", "RunFerence", "Agent-X"]
+  unified_fallback_tier: "TMC_Level"
+  discard_tier: "Discard"
+
+verification_budgets:
+  servers:
+    - name: "cityu"
+      gpus: 8
+    - name: "cityu_2"
+      gpus: 4
+  server_gpu_task_notify_hours: null            # >1h server GPU jobs run autonomously via remote_job.py nohup without advance approval
+  edge_device_scope: "jetson_only"              # No smartphone or human-study testing; optional edge validation at most on Jetson
+  jetson_task_notify_hours: 2.5                 # Must notify user before running Jetson jobs estimated >2.5h; <=2.5h autonomous
+  max_parallel_routes_round1: 4
+  max_parallel_routes_round2: 3
+  max_audit_rounds_per_route: 2
+  max_r1_revisions_after_opus: 1
+  spec_fairness_policy: "on_demand"             # Mechanical checks handle routine iso-budget & baselines; invoke Opus on new protocols/disputes
+  single_route_gpu_hour_limit_before_asking_user: 8
+
+convergence_and_reporting:
+  explore_first_then_converge: true             # Build working prototype first during exploration, then tighten at convergence
+  require_end_to_end_primary_metric_net_gain_per_module: true
+  forbid_auxiliary_metric_excuse: true          # Do not use power/memory auxiliary metrics to excuse a module with zero net gain on primary metric
+  plain_language_with_concrete_example_reporting: true
+
+human_checkpoints:
+  gate_1_idea_selection: "always_ask"
+  gate_2_r1_to_r2: "auto_via_opus"
+  gate_3_final_triage: "always_ask"
+  escalate_on_budget_exceeded: true
+  escalate_on_audit_deadlock: true
+  escalate_on_jetson_over_hours: 2.5

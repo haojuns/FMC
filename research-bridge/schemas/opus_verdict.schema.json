@@ -1,0 +1,166 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OpusGatekeeperVerdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "gate",
+    "decision",
+    "recommended_track",
+    "target_tier",
+    "confidence",
+    "one_line_verdict",
+    "macro_paper_quality_check",
+    "academic_bar_check",
+    "hard_constraints_for_next_round",
+    "required_kill_thresholds",
+    "top_reviewer_risks",
+    "real_device_or_user_transfer_risk",
+    "next_actions",
+    "checked_artifacts"
+  ],
+  "properties": {
+    "gate": {
+      "type": "string",
+      "enum": ["r1_to_r2", "final_triage", "tiebreak"]
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["PROCEED", "REVISE", "PIVOT", "DOWNGRADE_TMC", "DISCARD"]
+    },
+    "recommended_track": {
+      "type": "string",
+      "enum": [
+        "UbiComp",
+        "MobiCom",
+        "TMC_from_UbiComp",
+        "TMC_from_MobiCom",
+        "Discard"
+      ]
+    },
+    "target_tier": {
+      "type": "string",
+      "enum": ["UbiComp_Level", "MobiCom_Level", "TMC_Level", "Discard"]
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["high", "medium", "low"]
+    },
+    "one_line_verdict": {
+      "type": "string"
+    },
+    "macro_paper_quality_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "problem_meaningful_important_practical",
+        "minimal_effective_design",
+        "related_work_simple_adaptation_ruled_out",
+        "simpler_intuitive_alternative",
+        "over_engineering_flags",
+        "macro_verdict_summary"
+      ],
+      "properties": {
+        "problem_meaningful_important_practical": {
+          "type": "boolean"
+        },
+        "minimal_effective_design": {
+          "type": "boolean"
+        },
+        "related_work_simple_adaptation_ruled_out": {
+          "type": "boolean"
+        },
+        "simpler_intuitive_alternative": {
+          "type": "string"
+        },
+        "over_engineering_flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "macro_verdict_summary": {
+          "type": "string"
+        }
+      }
+    },
+    "academic_bar_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "passes_method_bar",
+        "mechanism_1_assessment",
+        "mechanism_2_assessment",
+        "coupling_verdict",
+        "demote_to_implementation"
+      ],
+      "properties": {
+        "passes_method_bar": {
+          "type": "boolean"
+        },
+        "mechanism_1_assessment": {
+          "type": "string"
+        },
+        "mechanism_2_assessment": {
+          "type": "string"
+        },
+        "coupling_verdict": {
+          "type": "string"
+        },
+        "demote_to_implementation": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "hard_constraints_for_next_round": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "required_kill_thresholds": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "top_reviewer_risks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["risk", "severity", "mitigation"],
+        "properties": {
+          "risk": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["fatal", "major", "minor"]
+          },
+          "mitigation": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "real_device_or_user_transfer_risk": {
+      "type": "string"
+    },
+    "next_actions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "checked_artifacts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

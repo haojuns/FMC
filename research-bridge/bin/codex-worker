@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Sandboxed Codex worker wrapper (GPT-6.3 Astra) with streaming session persistence.
+
+Key guarantees:
+  - Streams stdout JSONL line-by-line via Popen and persists `worker_session_id.txt`
+    IMMEDIATELY upon `thread.started`, so timeouts (exit 124) never lose `--resume`.
+  - Records `spec_sha256` and appends per-call accounting to `.bridge/call_ledger.jsonl`.
+  - Optional `--require-precheck-pass` blocks execution unless `.bridge/audit_index.json`
+    confirms `precheck == AUDIT_PASS` for the exact `spec_sha256`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_CODEX_APP_BIN = (
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
+    "CodexCLI.app/Contents/MacOS/codex"
+)
+DEFAULT_MODEL = "gpt-6.3-astra"
+DEFAULT_EFFORT = "max"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def append_ledger(bridge_dir: Path, entry: dict) -> None:
+    ledger = bridge_dir / "call_ledger.jsonl"
+    with ledger.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def resolve_codex_bin() -> str:
+    env_bin = os.environ.get("CODEX_CLI_PATH")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    which_bin = shutil.which("codex")
+    if which_bin:
+        return which_bin
+    if Path(DEFAULT_CODEX_APP_BIN).is_file():
+        return DEFAULT_CODEX_APP_BIN
+    sys.exit("ERROR: Could not locate codex CLI. Set CODEX_CLI_PATH or install `codex`.")
+
+
+def verify_precheck_pass(bridge_dir: Path, spec_sha256: str) -> tuple[bool, str]:
+    index_path = bridge_dir / "audit_index.json"
+    if not index_path.is_file():
+        return False, f"missing {index_path}; run codex-auditor --phase precheck first"
+    try:
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return False, f"invalid JSON in {index_path}: {exc}"
+    pre = idx.get("phases", {}).get("precheck")
+    if not isinstance(pre, dict):
+        return False, "no precheck entry in audit_index.json"
+    if pre.get("verdict") != "AUDIT_PASS":
+        return False, f"latest precheck verdict is {pre.get('verdict')} (must be AUDIT_PASS)"
+    if pre.get("spec_sha256") != spec_sha256:
+        return (
+            False,
+            f"precheck spec_sha256 mismatch (audited={pre.get('spec_sha256')}, current={spec_sha256}); "
+            "re-run precheck after editing task_spec.md",
+        )
+    return True, "ok"
+
+
+def build_worker_prompt(
+    task_text: str,
+    extra_prompt: str | None,
+    is_resume: bool,
+    allow_network: bool,
+) -> str:
+    remote_hint = (
+        "6. For remote GPU jobs longer than 2 minutes, use `auto-research/scripts/remote_job.py` "
+        "(submit -> poll -> fetch) with `nohup` so remote execution survives local timeouts.\n"
+        if allow_network
+        else ""
+    )
+    if is_resume:
+        parts = [
+            "You are resuming a sandboxed research execution task inside this workspace.",
+            "Apply only the requested follow-up changes, verify outputs by running commands, "
+            "and report concrete file paths and verified numbers.",
+        ]
+        if allow_network:
+            parts.append(
+                "Before re-running any remote GPU job, check `.bridge/remote_job_*.json` via "
+                "`remote_job.py poll` so completed jobs are fetched instead of needlessly re-run."
+            )
+        if task_text:
+            parts.append(f"## Follow-up Specification\n{task_text}")
+        if extra_prompt:
+            parts.append(f"## Additional Instruction\n{extra_prompt}")
+        return "\n\n".join(parts)
+
+    parts = [
+        "You are a rigorous research engineering worker (Codex / GPT-6.3 Astra) executing inside an isolated workspace.",
+        "Rules:\n"
+        "1. Follow the task specification strictly. Do not fabricate numbers, mock results, or weaken baselines.\n"
+        "2. Only modify files inside the current working directory.\n"
+        "3. Run and verify every code change or experiment before finishing.\n"
+        "4. Write machine-readable results (`metrics.json`, `run.log`, `repro_cmd.sh`) including required evidence keys "
+        "(`bottleneck_exists`, `latency_source`, `kv_bytes_read_frac`, `iso_budget_axis`, `evaluated_trace_ids`, `split`, `task_level_metric_included`).\n"
+        "5. End with a concise factual summary listing created/modified files, exact commands run, and verified outputs.\n"
+        f"{remote_hint}",
+        f"## Task Specification\n{task_text}",
+    ]
+    if extra_prompt:
+        parts.append(f"## Additional Instruction\n{extra_prompt}")
+    return "\n\n".join(parts)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run a sandboxed GPT-6.3 Astra worker via Codex CLI with streaming session persistence."
+    )
+    parser.add_argument("workdir", help="Isolated task directory or git worktree.")
+    parser.add_argument("--task-file", help="Path to markdown/text task spec (relative to cwd or workdir).")
+    parser.add_argument("--prompt", help="Inline prompt text (with or instead of --task-file).")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Model slug (default: {DEFAULT_MODEL}).")
+    parser.add_argument(
+        "--effort",
+        default=DEFAULT_EFFORT,
+        choices=["low", "medium", "high", "xhigh", "max"],
+        help=f"Reasoning effort (default: {DEFAULT_EFFORT}).",
+    )
+    parser.add_argument(
+        "--sandbox",
+        default="workspace-write",
+        choices=["workspace-write", "read-only"],
+        help="Sandbox policy (default: workspace-write).",
+    )
+    parser.add_argument(
+        "--allow-network",
+        action="store_true",
+        help="Allow outbound network inside workspace-write sandbox (e.g., for SSH to GPU servers).",
+    )
+    parser.add_argument(
+        "--require-precheck-pass",
+        action="store_true",
+        help="Refuse to execute unless `.bridge/audit_index.json` has `precheck == AUDIT_PASS` matching task-file SHA-256.",
+    )
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Resume an existing worker session ID, or omit ID to reuse .bridge/worker_session_id.txt.",
+    )
+    parser.add_argument("--timeout", type=int, default=1800, help="Command timeout in seconds (default: 1800).")
+    args = parser.parse_args()
+
+    workdir = Path(args.workdir).expanduser().resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    bridge_dir = workdir / ".bridge"
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+
+    task_text = ""
+    spec_sha256: str | None = None
+    tf_resolved: Path | None = None
+    if args.task_file:
+        tf = Path(args.task_file).expanduser()
+        if not tf.is_absolute() and not tf.exists():
+            tf_in_work = workdir / args.task_file
+            if tf_in_work.exists():
+                tf = tf_in_work
+        if not tf.is_file():
+            sys.exit(f"ERROR: task file not found: {args.task_file}")
+        tf_resolved = tf.resolve()
+        task_text = tf_resolved.read_text(encoding="utf-8").strip()
+        spec_sha256 = sha256_file(tf_resolved)
+
+    if not task_text and not args.prompt:
+        sys.exit("ERROR: Provide --task-file and/or --prompt.")
+
+    if args.require_precheck_pass:
+        if not spec_sha256:
+            sys.exit("ERROR: --require-precheck-pass requires --task-file.")
+        ok, reason = verify_precheck_pass(bridge_dir, spec_sha256)
+        if not ok:
+            sys.exit(f"ERROR: precheck gate blocked codex-worker: {reason}")
+
+    is_resume = args.resume is not None
+    session_id: str | None = None
+    session_file = bridge_dir / "worker_session_id.txt"
+    if is_resume:
+        if args.resume == "auto":
+            if not session_file.is_file():
+                sys.exit(f"ERROR: --resume auto requested but {session_file} does not exist.")
+            session_id = session_file.read_text(encoding="utf-8").strip()
+        else:
+            session_id = args.resume.strip()
+
+    prompt = build_worker_prompt(
+        task_text, args.prompt, is_resume=is_resume, allow_network=args.allow_network
+    )
+    codex_bin = resolve_codex_bin()
+
+    last_msg_path = bridge_dir / "worker_last_message.md"
+    events_path = bridge_dir / "worker_events.jsonl"
+    stderr_path = bridge_dir / "worker_stderr.log"
+    meta_path = bridge_dir / "worker_meta.json"
+
+    common_cfg = [
+        "--ignore-user-config",
+        "--skip-git-repo-check",
+        "-m",
+        args.model,
+        "-c",
+        f'model_reasoning_effort="{args.effort}"',
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        "memories.use_memories=false",
+        "-c",
+        "memories.generate_memories=false",
+        "--json",
+        "-o",
+        str(last_msg_path),
+    ]
+    if args.allow_network:
+        common_cfg.extend(["-c", "sandbox_workspace_write.network_access=true"])
+
+    if is_resume:
+        cmd = [
+            codex_bin,
+            "exec",
+            "resume",
+            *common_cfg,
+            "-c",
+            f'sandbox_mode="{args.sandbox}"',
+            str(session_id),
+            "-",
+        ]
+    else:
+        cmd = [
+            codex_bin,
+            "exec",
+            *common_cfg,
+            "-s",
+            args.sandbox,
+            "-C",
+            str(workdir),
+            "-",
+        ]
+
+    start = time.time()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        cwd=str(workdir),
+    )
+
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+
+    timed_out = False
+    observed_thread_id: str | None = session_id
+    observed_usage: dict | None = None
+    stderr_chunks: list[str] = []
+
+    def drain_stderr() -> None:
+        assert proc.stderr is not None
+        with stderr_path.open("w", encoding="utf-8") as sf:
+            for line in proc.stderr:
+                sf.write(line)
+                sf.flush()
+                stderr_chunks.append(line)
+
+    def drain_stdout() -> None:
+        nonlocal observed_thread_id, observed_usage
+        assert proc.stdout is not None
+        with events_path.open("w", encoding="utf-8") as ef:
+            for line in proc.stdout:
+                ef.write(line)
+                ef.flush()
+                stripped = line.strip()
+                if not stripped or not stripped.startswith("{"):
+                    continue
+                try:
+                    evt = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if evt.get("type") == "thread.started" and evt.get("thread_id"):
+                    observed_thread_id = str(evt["thread_id"])
+                    # Persist IMMEDIATELY so even a later timeout preserves --resume!
+                    session_file.write_text(observed_thread_id + "\n", encoding="utf-8")
+                elif evt.get("type") == "turn.completed" and isinstance(evt.get("usage"), dict):
+                    observed_usage = evt["usage"]
+
+    t_out = threading.Thread(target=drain_stdout, daemon=True)
+    t_err = threading.Thread(target=drain_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    try:
+        proc.wait(timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    duration = round(time.time() - start, 2)
+
+    if observed_thread_id and not session_file.is_file():
+        session_file.write_text(observed_thread_id + "\n", encoding="utf-8")
+
+    exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
+    status = "timeout" if timed_out else ("ok" if exit_code == 0 else "error")
+
+    meta = {
+        "status": status,
+        "exit_code": exit_code,
+        "model": args.model,
+        "effort": args.effort,
+        "sandbox": args.sandbox,
+        "allow_network": args.allow_network,
+        "resumed": is_resume,
+        "session_id": observed_thread_id,
+        "spec_file": str(tf_resolved) if tf_resolved else None,
+        "spec_sha256": spec_sha256,
+        "duration_sec": duration,
+        "usage": observed_usage,
+        "workdir": str(workdir),
+        "last_message_file": str(last_msg_path),
+        "events_file": str(events_path),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    append_ledger(bridge_dir, {
+        "tool": "codex-worker",
+        "status": status,
+        "exit_code": exit_code,
+        "model": args.model,
+        "effort": args.effort,
+        "resumed": is_resume,
+        "session_id": observed_thread_id,
+        "spec_sha256": spec_sha256,
+        "duration_sec": duration,
+        "usage": observed_usage,
+        "timestamp_utc": meta["timestamp_utc"],
+    })
+
+    print(json.dumps({
+        "tool": "codex-worker",
+        "status": status,
+        "exit_code": exit_code,
+        "model": args.model,
+        "effort": args.effort,
+        "session_id": observed_thread_id,
+        "spec_sha256": spec_sha256,
+        "duration_sec": duration,
+        "last_message_file": str(last_msg_path),
+        "meta_file": str(meta_path),
+    }, ensure_ascii=False))
+
+    if timed_out:
+        sys.stderr.write(
+            f"ERROR: codex-worker timed out after {args.timeout}s "
+            f"(session_id preserved: {observed_thread_id})\n"
+        )
+    elif exit_code != 0 and stderr_chunks:
+        sys.stderr.write("".join(stderr_chunks)[-1500:] + "\n")
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

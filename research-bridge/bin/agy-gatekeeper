@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""Ephemeral, read-only, flock-serialized, hash-bound Claude Code gatekeeper (default: claude-opus-5-6, effort: high).
+
+Supported gates (v2):
+  - stage1c_screen : True codebook_v3 two-question Deletion Test + MECH protection + verifiability filter
+  - spec_fairness  : On-demand iso-budget fairness & deadly trivial-baseline check (for new protocols / disputes)
+  - r1_to_r2       : Mechanism 1 bar check, PIVOT vs. REVISE vs. PROCEED, and hard constraints for next round
+  - final_triage   : Final MobiCom / UbiComp / TMC / Discard tier verdict
+  - tiebreak       : Deadlock arbitration after max audit rounds
+
+Environment overrides:
+  - CLAUDE_BIN               : Path/name of Claude Code CLI binary (default: /opt/homebrew/bin/claude)
+  - CLAUDE_GATEKEEPER_MODEL  : Default model ID (default: claude-opus-5-6)
+  - CLAUDE_GATEKEEPER_EFFORT : Default reasoning effort (default: high)
+
+Exit codes:
+  0 = PROCEED
+  2 = REVISE (fix in-place)
+  3 = DOWNGRADE_TMC
+  4 = DISCARD
+  5 = PIVOT (change hypothesis / mechanism)
+  124 = TIMEOUT
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+BACKEND_NAME = "claude-code-cli"
+DEFAULT_CLAUDE_BIN = "/opt/homebrew/bin/claude"
+DEFAULT_MODEL = "claude-opus-5-6"
+DEFAULT_EFFORT = "high"
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+LOCK_FILENAME = ".claude_cli.lock"
+DEFAULT_MAX_INPUT_CHARS = 55000
+READONLY_SYSTEM_PROMPT = (
+    "You are a strictly read-only, ephemeral academic Research Gatekeeper for a Mobile + Agent systems lab. "
+    "All tools and network access are disabled. Rely solely on the evidence provided in the user message, "
+    "do not attempt to invoke tools or fabricate numbers, and return only the required structured JSON verdict."
+)
+
+DECISION_EXIT_CODES = {
+    "PROCEED": 0,
+    "REVISE": 2,
+    "DOWNGRADE_TMC": 3,
+    "DISCARD": 4,
+    "PIVOT": 5,
+}
+
+GATE_SCHEMA_MAP = {
+    "stage1c_screen": "opus_stage1c_screen.schema.json",
+    "spec_fairness": "opus_spec_review.schema.json",
+    "r1_to_r2": "opus_verdict.schema.json",
+    "final_triage": "opus_verdict.schema.json",
+    "tiebreak": "opus_verdict.schema.json",
+}
+
+KEEP_VERDICTS = {
+    "KEEP_TOP_CANDIDATE",
+    "KEEP_WILDCARD_TEST_FIRST",
+    "KEEP_QUICK_FALSIFY_30M",
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def append_ledger(bridge_dir: Path, entry: dict) -> None:
+    ledger = bridge_dir / "call_ledger.jsonl"
+    with ledger.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+@contextlib.contextmanager
+def claude_process_lock(bridge_root: Path):
+    lock_path = bridge_root / LOCK_FILENAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def resolve_claude_bin() -> str:
+    env_bin = os.environ.get("CLAUDE_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+        resolved = shutil.which(env_bin)
+        if resolved:
+            return resolved
+        sys.exit(f"ERROR: CLAUDE_BIN is set to `{env_bin}` but could not be found.")
+    if Path(DEFAULT_CLAUDE_BIN).is_file():
+        return DEFAULT_CLAUDE_BIN
+    which_bin = shutil.which("claude")
+    if which_bin:
+        return which_bin
+    sys.exit(
+        f"ERROR: Could not locate Claude Code CLI (`{DEFAULT_CLAUDE_BIN}` or `claude` on PATH). "
+        "Set CLAUDE_BIN or verify Claude Code CLI is installed."
+    )
+
+
+def resolve_model_and_effort(cli_model: str | None, cli_effort: str | None) -> tuple[str, str]:
+    model = (cli_model or "").strip() or os.environ.get("CLAUDE_GATEKEEPER_MODEL", "").strip() or DEFAULT_MODEL
+    effort = (cli_effort or "").strip() or os.environ.get("CLAUDE_GATEKEEPER_EFFORT", "").strip() or DEFAULT_EFFORT
+    if effort not in VALID_EFFORTS:
+        sys.exit(
+            f"ERROR: invalid gatekeeper effort `{effort}` (valid choices: {', '.join(VALID_EFFORTS)})."
+        )
+    return model, effort
+
+
+def resolve_input_path(raw: str, workdir: Path) -> Path:
+    p = Path(raw).expanduser()
+    if p.is_file():
+        return p.resolve()
+    p_in_work = workdir / raw
+    if p_in_work.is_file():
+        return p_in_work.resolve()
+    sys.exit(f"ERROR: file not found: {raw}")
+
+
+def extract_json_envelope(stdout_text: str) -> dict:
+    stripped = stdout_text.strip()
+    if not stripped:
+        raise ValueError("empty stdout from claude")
+    try:
+        obj = json.loads(stripped)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    lines = stripped.splitlines()
+    for idx in range(len(lines) - 1, -1, -1):
+        candidate = lines[idx].strip()
+        if candidate.startswith("{") and candidate.endswith("}"):
+            try:
+                obj = json.loads(candidate)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+
+    first_brace = stripped.find("{")
+    last_brace = stripped.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        obj = json.loads(stripped[first_brace : last_brace + 1])
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("could not locate valid JSON envelope in claude stdout")
+
+
+def _parse_json_object_from_text(raw: str) -> dict | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        try:
+            obj = json.loads(text[first_brace : last_brace + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def extract_verdict_from_envelope(envelope: dict) -> tuple[dict | None, str | None]:
+    if envelope.get("is_error") is True:
+        detail = envelope.get("result") or envelope.get("subtype") or "unknown claude error"
+        return None, f"claude returned is_error=true: {detail}"
+    if envelope.get("type") == "result":
+        subtype = envelope.get("subtype")
+        if subtype not in (None, "success"):
+            detail = envelope.get("result") or ""
+            return None, f"claude returned non-success subtype `{subtype}`: {detail}"
+    elif "status" in envelope and envelope.get("status") != "SUCCESS":
+        return None, f"claude returned non-success status: {envelope.get('status')}"
+
+    structured = envelope.get("structured_output")
+    if isinstance(structured, dict):
+        return structured, None
+    if isinstance(structured, str):
+        parsed = _parse_json_object_from_text(structured)
+        if isinstance(parsed, dict):
+            return parsed, None
+
+    result_val = envelope.get("result")
+    if isinstance(result_val, dict):
+        return result_val, None
+    if isinstance(result_val, str):
+        parsed = _parse_json_object_from_text(result_val)
+        if isinstance(parsed, dict):
+            return parsed, None
+
+    return None, "claude-gatekeeper did not return a structured JSON verdict object."
+
+
+def validate_against_schema(instance: object, schema: dict, path: str = "$") -> list[str]:
+    """Validate structured verdict against our Draft-07 JSON Schema subset without third-party deps."""
+    errors: list[str] = []
+    expected_type = schema.get("type")
+    if expected_type == "object":
+        if not isinstance(instance, dict):
+            return [f"{path}: expected object, got {type(instance).__name__}"]
+        required = schema.get("required", [])
+        for key in required:
+            if key not in instance:
+                errors.append(f"{path}: missing required field `{key}`")
+        props = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            for key in instance:
+                if key not in props:
+                    errors.append(f"{path}: unexpected additional property `{key}`")
+        for key, subschema in props.items():
+            if key in instance and isinstance(subschema, dict):
+                errors.extend(validate_against_schema(instance[key], subschema, f"{path}.{key}"))
+    elif expected_type == "array":
+        if not isinstance(instance, list):
+            return [f"{path}: expected array, got {type(instance).__name__}"]
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and len(instance) < min_items:
+            errors.append(f"{path}: array length {len(instance)} < minItems {min_items}")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(instance):
+                errors.extend(validate_against_schema(item, item_schema, f"{path}[{idx}]"))
+    elif expected_type == "string":
+        if not isinstance(instance, str):
+            return [f"{path}: expected string, got {type(instance).__name__}"]
+    elif expected_type == "boolean":
+        if not isinstance(instance, bool):
+            return [f"{path}: expected boolean, got {type(instance).__name__}"]
+    elif expected_type == "integer":
+        if not isinstance(instance, int) or isinstance(instance, bool):
+            return [f"{path}: expected integer, got {type(instance).__name__}"]
+    elif expected_type == "number":
+        if not isinstance(instance, (int, float)) or isinstance(instance, bool):
+            return [f"{path}: expected number, got {type(instance).__name__}"]
+
+    enum_vals = schema.get("enum")
+    if enum_vals is not None and instance not in enum_vals:
+        errors.append(f"{path}: value {instance!r} not in enum {enum_vals}")
+    return errors
+
+
+def build_gatekeeper_prompt(
+    gate: str,
+    checkpoint_label: str,
+    checkpoint_text: str,
+    artifact_blocks: list[tuple[str, str]],
+    extra_focus: str | None,
+    verification_mode: str,
+) -> str:
+    verif_instruction = (
+        "5. SERVER-ONLY VERIFICATION MODE (`server_gpu_only`): Our lab currently runs all automated validation on "
+        "4/8-GPU Linux servers (NO physical phone or human user studies during automated screening/validation). "
+        "Honestly classify `verifiability` for each idea's FIRST falsifiable claim:\n"
+        "   - `gpu_proxy_ok`: Core bottleneck, equal-budget comparison, and task-level quality/memory/KV-bytes/GPU wall-clock "
+        "can be directly falsified on GPU servers.\n"
+        "   - `needs_device`: Primary falsifiable claim fundamentally depends on physical mobile hardware (e.g. hardware video codec motion vectors, "
+        "UFS QD=1 random-read physics, phone battery/thermal throttling).\n"
+        "   - `needs_user_study`: Primary falsifiable claim fundamentally depends on human-in-the-loop user effort or preference studies.\n"
+        "   If an idea is scientifically strong (`passes_deletion_test=true`, `heuristic_or_routine_flag=false`) BUT its `verifiability != gpu_proxy_ok`, "
+        "do NOT falsely kill it as a heuristic—mark its verdict `DEFER_NOT_SERVER_VERIFIABLE` so it is deferred cleanly out of the server-only pilot queue.\n"
+        if verification_mode == "server_gpu_only"
+        else "5. CALIBRATION / ALL-ENVIRONMENTS MODE (`all`): Judge purely on scientific innovation quality & Deletion Test. "
+        "Still label `verifiability` honestly (`gpu_proxy_ok | needs_device | needs_user_study`), but do NOT defer good ideas just because they need a device or user study.\n"
+    )
+
+    gate_rules = {
+        "stage1c_screen": (
+            "GATE: STAGE 1C POST-HOC MACRO-FIRST REVIEW + TRUE `codebook_v3` DELETION-TEST & ANTI-HEURISTIC SCREENING (`stage1c_screen`).\n"
+            "You are a sharp, fair, senior ACM MobiCom / MobiSys / SenSys / UbiComp Area Chair screening ALL unranked candidate idea cards BEFORE any GPU compute is spent.\n"
+            "CRITICAL ANTI-AUTO-RESEARCH-ILLUSION RULE — MACRO FIRST, TECHNICAL DETAILS SECOND:\n"
+            "Do NOT get seduced by polished math, clean jargon, or seemingly bug-free technical details (which make almost every auto-research proposal look superficially flaw-free). "
+            "For EVERY candidate idea, FIRST answer THREE macro reviewer gates after stripping buzzwords into `plain_language_core`:\n"
+            "  M1 (`problem_significance_ok` + `problem_significance_assessment`): Is the PROBLEM itself meaningful, important, and practical in real mobile/agent deployments — or is it a contrived benchmark/AI-invented toy bottleneck? If false -> KILL.\n"
+            "  M2 (`minimal_effective_design_ok` + `minimal_design_assessment`): Is the proposed design a MINIMAL EFFECTIVE DESIGN? Explicitly reject designs that are (i) over-engineered/needlessly complex, (ii) misaligned with the stated challenge, (iii) generic ML patches NOT specific to the target mobile/agent application, or (iv) solvable by a simpler, more intuitive alternative. If false -> KILL.\n"
+            "  M3 (`simple_adaptation_rebuttal_ok` + `simple_adaptation_baseline`): Does the idea clearly explain why closely related work CANNOT BE SIMPLY ADAPTED (e.g., parameter tweak, prompt change, standard quantization/pruning, lightweight wrapper) to solve the target problem? Name the single most dangerous `simple_adaptation_baseline`. If unconvincing on paper, do NOT award `KEEP_TOP_CANDIDATE`/`KEEP_WILDCARD_TEST_FIRST`: either KILL or force `KEEP_QUICK_FALSIFY_30M` so a <=30min pilot empirically tests `simple_adaptation_baseline`.\n"
+            "THEN apply the lab's unified `codebook_v3` innovation engine taxonomy (`SET`, `GOAL`, `INS`, `MECH`, `CAP`, `BOUND`, `XFER`, `PRIN`, `INFRA`) accurately:\n"
+            "- Note: `MECH` is the DEFAULT legitimate class for principled algorithm/inference/scheduling/routing/system mechanisms (including cross-layer systems, since `SYS` was merged into `MECH`). NEVER penalize or misclassify a principled `MECH` paper just because it is `MECH`!\n"
+            "For EVERY candidate idea, answer TWO mandatory Deletion-Test questions:\n"
+            "  Q1 (`deleted_claim_loss`): If you delete this idea's single core claim/mechanism, what specific observable outcome or unique conclusion collapses?\n"
+            "  Q2 (`distinguishing_control`): What cheap, equal-budget control / trivial baseline separates this mechanism from a routine engineering heuristic?\n"
+            "Hard filtering & protection rules:\n"
+            "1. KILL (`KILL_HEURISTIC_OR_JARGON`, `heuristic_or_routine_flag=true`, `passes_deletion_test=false`, `codebook_v3_engine=NONE_HEURISTIC_DISGUISE`) ONLY ideas that—even after fair reading—reduce to a static threshold, pattern-matching pin list, fixed rule switcher, or standard caching/dedup/compression patch with NO principled replacement or formal advantage over `distinguishing_control`.\n"
+            "2. KILL (`KILL_CROWDED_OR_WEAK`, `mobile_design_space_ok=false` OR `problem_significance_ok=false` OR `minimal_effective_design_ok=false`) ideas that are:\n"
+            "   (a) Solving a contrived, low-importance, or impractical toy problem (`problem_significance_ok=false`);\n"
+            "   (b) Over-engineered, challenge-misaligned, non-application-specific, or beaten by a simpler intuitive alternative (`minimal_effective_design_ok=false`);\n"
+            "   (c) Heavily crowded in 2024-2026 systems (e.g., generic prefill/KV prefix reuse) or lacking justification for why closely related work cannot be simply adapted;\n"
+            "   (d) **Single objective/reward/loss tweaks** or **thin rule-solvable problems** where a simple 10-line filtering/pruning rule already solves 80%+ of the issue.\n"
+            "3. PHD THESIS SCOPE ALIGNMENT (`phd_scope_fit`): Classify every idea against the PhD thesis matrix `On-device Adaptation (AI pipeline + Mobile constraints; Objects: data + model -> agent)`:\n"
+            "   - `core_data_collection`: active/selective data collection & curation for mobile/robot agents (existing: Kollect [Latency], robot data collection [prep])\n"
+            "   - `core_memory_management`: agent memory/context/tool-memory management under mobile Memory, Storage, Isolation/Trust, or Continual-Update constraints (existing: RunFerence* [Latency, first-author])\n"
+            "   - `core_model_adaptation`: on-device continual/LoRA/TTA/personalization adaptation under mobile constraints (existing: AdaShadow [Latency], TaskIT [Memory])\n"
+            "   - `adjacent_agent_systems`: strong mobile/agent systems idea adjacent to the 3 operations (keep ONLY if exceptionally sharp and rich in mobile design space)\n"
+            "   - `out_of_scope`: unrelated to on-device adaptation / mobile agent pipelines -> KILL.\n"
+            "4. PROTECT ALL genuine innovations across `INS`, `GOAL`, `SET`, `MECH`, `CAP`, `BOUND`, `XFER`, `PRIN`, `INFRA` that pass M1-M3 and have rich mobile design space (`mobile_design_space_ok=true`):\n"
+            "   - Specifically PROTECT `MECH` ideas that introduce a principled, minimal-effective mechanism substitution, budgeted optimization formulation, or non-independent coupled model/runtime co-design AND clearly explain why they beat both `deadliest_trivial_baseline` and `simple_adaptation_baseline` under equal budget.\n"
+            "   - Use `KEEP_TOP_CANDIDATE` for strong principled candidates, `KEEP_WILDCARD_TEST_FIRST` for bold high-upside reversals, and `KEEP_QUICK_FALSIFY_30M` for borderline/controversial ideas (including unverified simple-adaptation disputes) that propose a clean <=30min distinguishing test.\n"
+            "5. For EVERY idea, name its single `deadliest_trivial_baseline`, its single `simple_adaptation_baseline`, its `first_falsifiable_observation`, and 1-sentence assessments for `problem_significance_assessment`, `minimal_design_assessment`, and `design_space_assessment`.\n"
+            + verif_instruction
+        ),
+        "spec_fairness": (
+            "GATE: ON-DEMAND PRE-EXECUTION FAIRNESS & TRIVIAL-BASELINE CHECK (`spec_fairness`).\n"
+            "Inspect the proposed experiment spec and Pilot metrics BEFORE GPU workers run.\n"
+            "Check strictly:\n"
+            "1. ISO-BUDGET FAIRNESS (`iso_budget_fairness_ok`): Do baselines and proposed methods consume the SAME KV bytes / FLOPs / token / memory budget (within +-10%) when accuracy is compared?\n"
+            "2. DEADLIEST TRIVIAL BASELINES (`missing_trivial_baselines`): Name every simple equal-budget baseline missing from the spec.\n"
+            "3. MOTIVATION ARTIFACT RISK (`motivation_artifact_risk`): Could the observed Pilot bottleneck be a baseline code bug, truncated context, or analytic formula artifact rather than a real problem?\n"
+            "4. Output `PROCEED` ONLY if iso-budget fairness holds AND no deadly trivial baseline is missing; otherwise `REVISE` with concrete `required_spec_patches` (or `DISCARD` if the motivation is dead)."
+        ),
+        "r1_to_r2": (
+            "GATE: ROUND 1 -> ROUND 2 MACRO-FIRST PAPER QUALITY + MECHANISM BAR & COUPLING APPROVAL (`r1_to_r2`).\n"
+            "ANTI-AUTO-RESEARCH-ILLUSION RULE: Do NOT dive straight into technical details or clean ablation numbers! "
+            "First evaluate `macro_paper_quality_check` ruthlessly from a senior UbiComp/MobiCom PC perspective:\n"
+            "  1. `problem_meaningful_important_practical`: Is the problem genuinely meaningful, important, and practical?\n"
+            "  2. `minimal_effective_design`: Is the design minimal & effective (not over-engineered, 1-to-1 aligned with the stated challenge, specific to the target mobile/agent application, and NOT replaceable by a simpler, more intuitive alternative)? List any unnecessary complexity in `over_engineering_flags` and name the strongest `simpler_intuitive_alternative`.\n"
+            "  3. `related_work_simple_adaptation_ruled_out`: Do the evidence and argument convincingly prove that closely related work CANNOT be simply adapted to solve the target problem?\n"
+            "If ANY of these 3 macro gates is false, you MUST NOT output `PROCEED` — even if technical details and audit logs look spotless!\n"
+            "Then decide whether audited Round 1 evidence justifies investing GPU hours into Round 2 coupled M1<->M2 design:\n"
+            "- `PROCEED` (exit 0): All 3 macro gates pass AND at least one audited, non-killed route beats equal-budget baselines cleanly on task-level metrics -> approve M1 Anchor + minimal-effective M2 coupling (ONLY if forced by measured residual bottleneck).\n"
+            "- `REVISE` (exit 2): Problem is real, fix concrete implementation/measurement bugs, strip over-engineering, or test missing simple-adaptation baseline in-place.\n"
+            "- `PIVOT` (exit 5): Current hypothesis or problem framing failed cleanly -> keep domain only if a fundamentally different orthogonal mechanism is warranted, otherwise `DISCARD`.\n"
+            "- `DOWNGRADE_TMC` (exit 3) or `DISCARD` (exit 4).\n"
+            "MANDATORY: Populate `hard_constraints_for_next_round` and `required_kill_thresholds` concretely (including exact equal-budget axes and prohibitions against reusing seen test traces) so Carbon `failure_replan` / `coupling_design` MUST obey them."
+        ),
+        "final_triage": (
+            "GATE: FINAL VENUE TIER TRIAGE (`final_triage`) — MACRO-FIRST REVIEW PROTOCOL.\n"
+            "ANTI-AUTO-RESEARCH-ILLUSION RULE: Evaluate `macro_paper_quality_check` FIRST before weighing technical details or ablation tables. "
+            "A technically spotless auto-research system that fails (1) `problem_meaningful_important_practical`, (2) `minimal_effective_design` (over-engineered, challenge-misaligned, non-application-specific, or beaten by `simpler_intuitive_alternative`), or (3) `related_work_simple_adaptation_ruled_out` MUST NOT be promoted as top-venue `PROCEED`!\n"
+            "Apply the 5-paper lab benchmark rubric strictly (AdaShadow / TaskIT / Kollect / RunFerence / Agent-X):\n"
+            "- `UbiComp_Level`: passes all 3 macro gates + primary metric serves human UX / human-in-the-loop effort + minimal-effective coupled dual-mechanism + beats strong, trivial, and simple-adaptation baselines.\n"
+            "- `MobiCom_Level`: passes all 3 macro gates + primary metric serves mobile/agent system efficiency with MEASURED (not analytic-only) metrics + minimal-effective coupled dual-mechanism + beats strong, trivial, and simple-adaptation baselines.\n"
+            "- `TMC_Level`: solid reproducible minimal-effective gain but lower novelty/scarcity.\n"
+            "- `Discard`: contrived/unimportant problem, over-engineered with simpler alternative, closely related work can be simply adapted, overhead cancels gain, or beaten by simple heuristic.\n"
+            "END-TO-END PRIMARY-METRIC CONVERGENCE RULE: At final convergence, EVERY independent module MUST deliver real net gain on the core primary end-to-end metric (e.g., real end-to-end latency); do NOT accept auxiliary metrics (e.g., power or memory alone) as an excuse to keep a module that fails to improve the primary metric (demote or strip it in `over_engineering_flags` / `demote_to_implementation`).\n"
+            "Explicitly separate Method vs. Implementation in `demote_to_implementation` and list unnecessary modules in `over_engineering_flags`."
+        ),
+        "tiebreak": (
+            "GATE: AUDIT DEADLOCK ARBITRATION (`tiebreak`).\n"
+            "The worker and auditor failed to converge within max audit rounds. First verify `macro_paper_quality_check`, then resolve the dispute decisively (`PROCEED` / `REVISE` / `PIVOT` / `DISCARD`) "
+            "and emit exact `hard_constraints_for_next_round`."
+        ),
+    }[gate]
+
+    parts = [
+        "You are an independent, ruthless-yet-fair Research Gatekeeper (Claude Opus) for a Mobile + Agent systems lab.",
+        "You are STRICTLY READ-ONLY and EPHEMERAL. Rely ONLY on the evidence attached below; do NOT browse outside files or fabricate numbers.",
+        gate_rules,
+        f"Record `gate` as `{gate}` in your structured JSON output.",
+        f"## Input Brief / Checkpoint: {checkpoint_label}\n{checkpoint_text}",
+    ]
+    for label, content in artifact_blocks:
+        parts.append(f"## Audited Artifact: {label}\n{content}")
+    if extra_focus:
+        parts.append(f"## Specific Question for This Gate\n{extra_focus}")
+    return "\n\n".join(parts)
+
+
+def enforce_consistency(verdict: dict, gate: str, verification_mode: str) -> tuple[dict, bool]:
+    fixed = False
+    verdict["gate"] = gate
+
+    if gate == "stage1c_screen":
+        rec: list[str] = []
+        deferred: list[str] = []
+        killed_hj: list[str] = []
+        killed_cw: list[str] = []
+
+        for item in verdict.get("screened_ideas", []):
+            iid = str(item.get("idea_id", "")).strip()
+            v = item.get("verdict")
+            passes = item.get("passes_deletion_test") is True
+            heur = item.get("heuristic_or_routine_flag") is True
+            eng = item.get("codebook_v3_engine")
+            verif = item.get("verifiability")
+            design_ok = item.get("mobile_design_space_ok", True) is True
+            scope_fit = item.get("phd_scope_fit", "adjacent_agent_systems")
+            prob_ok = item.get("problem_significance_ok", True) is True
+            min_design_ok = item.get("minimal_effective_design_ok", True) is True
+            adapt_ok = item.get("simple_adaptation_rebuttal_ok", True) is True
+            adapt_baseline = str(item.get("simple_adaptation_baseline", "")).strip()
+
+            # Enforce deletion-test / heuristic consistency
+            if heur or not passes or eng == "NONE_HEURISTIC_DISGUISE":
+                if v not in ("KILL_HEURISTIC_OR_JARGON", "KILL_CROWDED_OR_WEAK"):
+                    item["verdict"] = "KILL_HEURISTIC_OR_JARGON"
+                    item["recommended_track"] = "Discard"
+                    v = "KILL_HEURISTIC_OR_JARGON"
+                    fixed = True
+            # Enforce Macro-First gates (problem significance + minimal effective design) & PhD scope / design space
+            elif not prob_ok or not min_design_ok or not design_ok or scope_fit == "out_of_scope":
+                if v not in ("KILL_HEURISTIC_OR_JARGON", "KILL_CROWDED_OR_WEAK"):
+                    item["verdict"] = "KILL_CROWDED_OR_WEAK"
+                    item["recommended_track"] = "Discard"
+                    v = "KILL_CROWDED_OR_WEAK"
+                    fixed = True
+            # If simple-adaptation rebuttal is unconvincing on paper, forbid full promotion:
+            # allow ONLY KEEP_QUICK_FALSIFY_30M when a concrete simple_adaptation_baseline is named to test empirically.
+            elif not adapt_ok and v in ("KEEP_TOP_CANDIDATE", "KEEP_WILDCARD_TEST_FIRST"):
+                if adapt_baseline:
+                    item["verdict"] = "KEEP_QUICK_FALSIFY_30M"
+                    v = "KEEP_QUICK_FALSIFY_30M"
+                else:
+                    item["verdict"] = "KILL_CROWDED_OR_WEAK"
+                    item["recommended_track"] = "Discard"
+                    v = "KILL_CROWDED_OR_WEAK"
+                fixed = True
+            elif not adapt_ok and v == "KEEP_QUICK_FALSIFY_30M" and not adapt_baseline:
+                item["verdict"] = "KILL_CROWDED_OR_WEAK"
+                item["recommended_track"] = "Discard"
+                v = "KILL_CROWDED_OR_WEAK"
+                fixed = True
+            # Enforce server-only verifiability deferral (do NOT misclassify as heuristic kill!)
+            elif verification_mode == "server_gpu_only" and verif != "gpu_proxy_ok":
+                if v in KEEP_VERDICTS:
+                    item["verdict"] = "DEFER_NOT_SERVER_VERIFIABLE"
+                    v = "DEFER_NOT_SERVER_VERIFIABLE"
+                    fixed = True
+
+            if v in KEEP_VERDICTS:
+                rec.append(iid)
+            elif v == "DEFER_NOT_SERVER_VERIFIABLE":
+                deferred.append(iid)
+            elif v == "KILL_HEURISTIC_OR_JARGON":
+                killed_hj.append(iid)
+            elif v == "KILL_CROWDED_OR_WEAK":
+                killed_cw.append(iid)
+
+        if verdict.get("recommended_for_pilot") != rec:
+            verdict["recommended_for_pilot"] = rec
+            fixed = True
+        if verdict.get("deferred_not_server_verifiable") != deferred:
+            verdict["deferred_not_server_verifiable"] = deferred
+            fixed = True
+        if verdict.get("killed_as_heuristic_or_jargon") != killed_hj:
+            verdict["killed_as_heuristic_or_jargon"] = killed_hj
+            fixed = True
+        if verdict.get("killed_as_crowded_or_weak") != killed_cw:
+            verdict["killed_as_crowded_or_weak"] = killed_cw
+            fixed = True
+        if not rec and verdict.get("decision") == "PROCEED":
+            verdict["decision"] = "REVISE" if deferred else "DISCARD"
+            fixed = True
+        return verdict, fixed
+
+    if gate == "spec_fairness":
+        iso_ok = verdict.get("iso_budget_fairness_ok") is True
+        missing = verdict.get("missing_trivial_baselines", [])
+        patches = verdict.get("required_spec_patches", [])
+        if (not iso_ok or missing or patches) and verdict.get("decision") == "PROCEED":
+            verdict["decision"] = "REVISE"
+            fixed = True
+        return verdict, fixed
+
+    # r1_to_r2 / final_triage / tiebreak
+    # Macro-First mechanical guard: failing any of the 3 macro paper-quality gates blocks PROCEED
+    # even when technical details / ablations look spotless.
+    macro = verdict.get("macro_paper_quality_check")
+    if isinstance(macro, dict) and gate in ("r1_to_r2", "final_triage"):
+        m_prob = macro.get("problem_meaningful_important_practical", True) is True
+        m_min = macro.get("minimal_effective_design", True) is True
+        m_adapt = macro.get("related_work_simple_adaptation_ruled_out", True) is True
+        if not (m_prob and m_min and m_adapt):
+            if verdict.get("decision") == "PROCEED":
+                verdict["decision"] = "DISCARD" if (not m_prob and gate == "final_triage") else ("PIVOT" if not m_prob else "REVISE")
+                fixed = True
+            bar = verdict.get("academic_bar_check")
+            if isinstance(bar, dict) and bar.get("passes_method_bar") is True:
+                bar["passes_method_bar"] = False
+                fixed = True
+
+    decision = verdict.get("decision")
+    if decision == "DISCARD":
+        if verdict.get("recommended_track") != "Discard":
+            verdict["recommended_track"] = "Discard"
+            fixed = True
+        if verdict.get("target_tier") != "Discard":
+            verdict["target_tier"] = "Discard"
+            fixed = True
+    elif decision == "DOWNGRADE_TMC" and verdict.get("target_tier") != "TMC_Level":
+        verdict["target_tier"] = "TMC_Level"
+        fixed = True
+    return verdict, fixed
+
+
+def render_verdict_markdown(data: dict, gate: str) -> str:
+    if gate == "stage1c_screen":
+        lines = [
+            "# Opus Stage 1C Deletion-Test & Anti-Heuristic Screen (`stage1c_screen`)",
+            "",
+            f"- **Decision**: `{data.get('decision')}`",
+            f"- **Recommended for Server GPU Pilot**: `{', '.join(data.get('recommended_for_pilot', [])) or 'None'}`",
+            f"- **Deferred (Needs Device / User Study)**: `{', '.join(data.get('deferred_not_server_verifiable', [])) or 'None'}`",
+            f"- **Killed (Heuristic / Jargon)**: `{', '.join(data.get('killed_as_heuristic_or_jargon', [])) or 'None'}`",
+            f"- **Killed (Crowded / Weak)**: `{', '.join(data.get('killed_as_crowded_or_weak', [])) or 'None'}`",
+            f"- **Summary**: {data.get('summary', '')}",
+            "",
+            "## Screened Candidates",
+            "",
+        ]
+        for item in data.get("screened_ideas", []):
+            lines.extend([
+                f"### [{item.get('verdict')} | `{item.get('codebook_v3_engine')}` | `{item.get('phd_scope_fit', 'n/a')}` | `{item.get('verifiability')}` | {item.get('recommended_track')}] {item.get('idea_id')}",
+                f"- **Plain-Language Core**: {item.get('plain_language_core', '')}",
+                f"- **M1 Problem Meaningful/Important/Practical**: `{item.get('problem_significance_ok')}` — {item.get('problem_significance_assessment', '')}",
+                f"- **M2 Minimal Effective Design**: `{item.get('minimal_effective_design_ok')}` — {item.get('minimal_design_assessment', '')}",
+                f"- **M3 Simple-Adaptation Rebuttal**: `{item.get('simple_adaptation_rebuttal_ok')}` ｜ **Simple Adaptation Baseline**: {item.get('simple_adaptation_baseline', '')}",
+                f"- **Mobile Design Space OK**: `{item.get('mobile_design_space_ok')}` — {item.get('design_space_assessment', '')}",
+                f"- **Q1 Deleted-Claim Loss**: {item.get('deleted_claim_loss', '')}",
+                f"- **Q2 Distinguishing Control**: {item.get('distinguishing_control', '')}",
+                f"- **Deletion Test Pass**: `{item.get('passes_deletion_test')}` ｜ **Heuristic Flag**: `{item.get('heuristic_or_routine_flag')}`",
+                f"- **Deadliest Trivial Baseline**: {item.get('deadliest_trivial_baseline', '')}",
+                f"- **First Falsifiable Observation**: {item.get('first_falsifiable_observation', '')}",
+                f"- **Verdict Reason**: {item.get('reason', '')}",
+                "",
+            ])
+        return "\n".join(lines)
+
+    if gate == "spec_fairness":
+        lines = [
+            "# Opus Pre-Execution Fairness & Trivial-Baseline Check (`spec_fairness`)",
+            "",
+            f"- **Decision**: `{data.get('decision')}`",
+            f"- **Recommended Track**: `{data.get('recommended_track')}`",
+            f"- **Iso-Budget Fairness OK**: `{data.get('iso_budget_fairness_ok')}`",
+            f"- **One-Line Verdict**: {data.get('one_line_verdict', '')}",
+            "",
+            "## Missing Deadly Trivial Baselines",
+        ]
+        for b in data.get("missing_trivial_baselines", []) or ["None"]:
+            lines.append(f"- {b}")
+        lines.extend([
+            "",
+            "## Motivation Artifact Risk",
+            data.get("motivation_artifact_risk", ""),
+            "",
+            "## Required Spec Patches Before GPU Launch",
+        ])
+        for p in data.get("required_spec_patches", []) or ["None"]:
+            lines.append(f"- {p}")
+        lines.append("")
+        return "\n".join(lines)
+
+    macro = data.get("macro_paper_quality_check", {})
+    bar = data.get("academic_bar_check", {})
+    lines = [
+        f"# Opus Gatekeeper Verdict (`{data.get('gate')}`)",
+        "",
+        f"- **Decision**: `{data.get('decision')}`",
+        f"- **Recommended Track**: `{data.get('recommended_track')}`",
+        f"- **Target Tier**: `{data.get('target_tier')}`",
+        f"- **Confidence**: `{data.get('confidence')}`",
+        f"- **One-Line Verdict**: {data.get('one_line_verdict', '')}",
+        "",
+        "## Macro-First Paper Quality Check (Before Technical Details)",
+        f"- **Problem Meaningful / Important / Practical**: `{macro.get('problem_meaningful_important_practical')}`",
+        f"- **Minimal Effective Design**: `{macro.get('minimal_effective_design')}`",
+        f"- **Closely Related Work Simple-Adaptation Ruled Out**: `{macro.get('related_work_simple_adaptation_ruled_out')}`",
+        f"- **Strongest Simpler / More Intuitive Alternative**: {macro.get('simpler_intuitive_alternative', '')}",
+        f"- **Macro Verdict Summary**: {macro.get('macro_verdict_summary', '')}",
+        "- **Over-Engineering / Misalignment Flags**:",
+    ]
+    for flag in macro.get("over_engineering_flags", []) or ["None"]:
+        lines.append(f"  - {flag}")
+    lines.extend([
+        "",
+        "## Hard Constraints for Next Round (Mandatory Inheritance)",
+    ])
+    for c in data.get("hard_constraints_for_next_round", []) or ["None"]:
+        lines.append(f"- {c}")
+    lines.extend(["", "## Required Kill Thresholds"])
+    for k in data.get("required_kill_thresholds", []) or ["None"]:
+        lines.append(f"- {k}")
+    lines.extend([
+        "",
+        "## Academic Bar Check (Benchmark Granularity)",
+        f"- **Passes Method Bar**: `{bar.get('passes_method_bar')}`",
+        f"- **Mechanism 1**: {bar.get('mechanism_1_assessment', '')}",
+        f"- **Mechanism 2**: {bar.get('mechanism_2_assessment', '')}",
+        f"- **Coupling Verdict**: {bar.get('coupling_verdict', '')}",
+        "- **Demote to Implementation**:",
+    ])
+    for item in bar.get("demote_to_implementation", []) or ["None"]:
+        lines.append(f"  - {item}")
+    lines.extend(["", "## Top Reviewer Risks"])
+    for risk in data.get("top_reviewer_risks", []):
+        lines.append(
+            f"- **[{risk.get('severity', '').upper()}]** {risk.get('risk', '')} "
+            f"— *Mitigation*: {risk.get('mitigation', '')}"
+        )
+    lines.extend([
+        "",
+        "## Real-Device / User Transfer Risk",
+        data.get("real_device_or_user_transfer_risk", ""),
+        "",
+        "## Next Actions",
+    ])
+    for act in data.get("next_actions", []):
+        lines.append(f"- {act}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_claude_cmd(
+    claude_bin: str,
+    model: str,
+    effort: str,
+    schema_json_str: str,
+) -> list[str]:
+    return [
+        claude_bin,
+        "-p",
+        "--model",
+        model,
+        "--effort",
+        effort,
+        "--output-format",
+        "json",
+        "--json-schema",
+        schema_json_str,
+        "--tools",
+        "",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--no-chrome",
+        "--safe-mode",
+        "--system-prompt",
+        READONLY_SYSTEM_PROMPT,
+    ]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            f"Run an ephemeral, read-only, flock-serialized Claude gatekeeper via local Claude Code CLI "
+            f"(default: {DEFAULT_MODEL}, effort: {DEFAULT_EFFORT})."
+        )
+    )
+    parser.add_argument("workdir", help="Idea or run directory (verdict written to <workdir>/.bridge/).")
+    parser.add_argument(
+        "--gate",
+        required=True,
+        choices=["stage1c_screen", "spec_fairness", "r1_to_r2", "final_triage", "tiebreak"],
+        help="Decision gate type.",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        required=True,
+        help="Path to input cards/CHECKPOINT.md/task_spec.md (relative to cwd or workdir).",
+    )
+    parser.add_argument(
+        "-a",
+        "--artifact",
+        action="append",
+        default=[],
+        help="Optional audited artifact (e.g., metrics.json, audit_report_postcheck_r1.json). Repeatable.",
+    )
+    parser.add_argument(
+        "--verification-mode",
+        default="server_gpu_only",
+        choices=["server_gpu_only", "all"],
+        help="(stage1c_screen) Defer needs_device/needs_user_study ideas in server_gpu_only mode (default), or judge all in calibration mode.",
+    )
+    parser.add_argument("--extra-focus", help="Optional specific question for Claude Opus at this gate.")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=f"Claude Code model ID or alias (default: $CLAUDE_GATEKEEPER_MODEL or {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--effort",
+        default=None,
+        choices=list(VALID_EFFORTS),
+        help=f"Reasoning effort level (default: $CLAUDE_GATEKEEPER_EFFORT or {DEFAULT_EFFORT}).",
+    )
+    parser.add_argument(
+        "--max-input-chars",
+        type=int,
+        default=DEFAULT_MAX_INPUT_CHARS,
+        help=f"Hard input size cap (default: {DEFAULT_MAX_INPUT_CHARS} chars).",
+    )
+    parser.add_argument("--timeout", type=int, default=600, help="Command timeout in seconds (default: 600).")
+    args = parser.parse_args()
+
+    model, effort = resolve_model_and_effort(args.model, args.effort)
+
+    workdir = Path(args.workdir).expanduser().resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    bridge_dir = workdir / ".bridge"
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+
+    inputs_sha256: dict[str, str] = {}
+    cp_path = resolve_input_path(args.checkpoint, workdir)
+    inputs_sha256[cp_path.name] = sha256_file(cp_path)
+    cp_text = cp_path.read_text(encoding="utf-8").strip()
+
+    artifact_blocks: list[tuple[str, str]] = []
+    for raw_art in args.artifact:
+        ap = resolve_input_path(raw_art, workdir)
+        inputs_sha256[ap.name] = sha256_file(ap)
+        artifact_blocks.append((ap.name, ap.read_text(encoding="utf-8").strip()))
+
+    prompt = build_gatekeeper_prompt(
+        gate=args.gate,
+        checkpoint_label=cp_path.name,
+        checkpoint_text=cp_text,
+        artifact_blocks=artifact_blocks,
+        extra_focus=args.extra_focus,
+        verification_mode=args.verification_mode,
+    )
+
+    if len(prompt) > args.max_input_chars:
+        sys.exit(
+            f"ERROR: Opus gatekeeper input ({len(prompt)} chars) exceeds cap ({args.max_input_chars}). "
+            "Trim redundant logs or increase --max-input-chars explicitly."
+        )
+
+    bridge_root = Path(__file__).resolve().parent.parent
+    schema_path = bridge_root / "schemas" / GATE_SCHEMA_MAP[args.gate]
+    if not schema_path.is_file():
+        sys.exit(f"ERROR: gatekeeper schema missing: {schema_path}")
+    schema_obj = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema_json_str = json.dumps(schema_obj, separators=(",", ":"), ensure_ascii=False)
+
+    claude_bin = resolve_claude_bin()
+    cmd = build_claude_cmd(
+        claude_bin=claude_bin,
+        model=model,
+        effort=effort,
+        schema_json_str=schema_json_str,
+    )
+    child_env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+
+    raw_path = bridge_dir / f"opus_raw_{args.gate}.json"
+    stderr_path = bridge_dir / f"opus_stderr_{args.gate}.log"
+    meta_path = bridge_dir / f"opus_meta_{args.gate}.json"
+    verdict_json_path = bridge_dir / f"opus_verdict_{args.gate}.json"
+    verdict_md_path = bridge_dir / f"opus_verdict_{args.gate}.md"
+
+    start = time.time()
+    try:
+        with claude_process_lock(bridge_root):
+            proc = subprocess.run(
+                cmd,
+                input=prompt,
+                text=True,
+                capture_output=True,
+                cwd=str(workdir),
+                env=child_env,
+                timeout=args.timeout,
+            )
+    except subprocess.TimeoutExpired:
+        duration = round(time.time() - start, 2)
+        ts_utc = datetime.now(timezone.utc).isoformat()
+        meta = {
+            "status": "timeout",
+            "exit_code": 124,
+            "backend": BACKEND_NAME,
+            "gate": args.gate,
+            "model": model,
+            "effort": effort,
+            "input_chars": len(prompt),
+            "inputs_sha256": inputs_sha256,
+            "duration_sec": duration,
+            "timestamp_utc": ts_utc,
+        }
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        append_ledger(bridge_dir, {
+            "tool": "agy-gatekeeper",
+            "backend": BACKEND_NAME,
+            "gate": args.gate,
+            "status": "timeout",
+            "model": model,
+            "effort": effort,
+            "duration_sec": duration,
+            "timestamp_utc": ts_utc,
+        })
+        sys.stderr.write(f"ERROR: agy-gatekeeper timed out after {args.timeout}s\n")
+        return 124
+
+    duration = round(time.time() - start, 2)
+    stderr_path.write_text(proc.stderr or "", encoding="utf-8")
+    raw_path.write_text(proc.stdout or "", encoding="utf-8")
+
+    if proc.returncode != 0:
+        sys.stderr.write(f"ERROR: agy-gatekeeper failed (exit={proc.returncode})\n")
+        if proc.stderr:
+            sys.stderr.write(proc.stderr[-1500:] + "\n")
+        elif proc.stdout:
+            sys.stderr.write(proc.stdout[-1500:] + "\n")
+        return proc.returncode
+
+    try:
+        envelope = extract_json_envelope(proc.stdout or "")
+    except (ValueError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"ERROR: failed to parse claude JSON output: {exc}\n")
+        return 1
+
+    verdict, extract_err = extract_verdict_from_envelope(envelope)
+    if extract_err or not isinstance(verdict, dict):
+        sys.stderr.write(f"ERROR: {extract_err or 'missing structured verdict object'}\n")
+        return 1
+
+    verdict, consistency_fixed = enforce_consistency(verdict, args.gate, args.verification_mode)
+    schema_errors = validate_against_schema(verdict, schema_obj)
+    if schema_errors:
+        sys.stderr.write("ERROR: gatekeeper verdict failed JSON Schema validation:\n")
+        for err in schema_errors[:20]:
+            sys.stderr.write(f"  - {err}\n")
+        return 1
+
+    ts_utc = datetime.now(timezone.utc).isoformat()
+
+    verdict_with_binding = {
+        **verdict,
+        "_binding": {
+            "backend": BACKEND_NAME,
+            "gate": args.gate,
+            "model": model,
+            "effort": effort,
+            "verification_mode": args.verification_mode,
+            "inputs_sha256": inputs_sha256,
+            "consistency_fixed": consistency_fixed,
+            "timestamp_utc": ts_utc,
+        },
+    }
+    verdict_json_path.write_text(
+        json.dumps(verdict_with_binding, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    verdict_md_path.write_text(render_verdict_markdown(verdict, args.gate), encoding="utf-8")
+
+    decision = verdict["decision"]
+    exit_code = DECISION_EXIT_CODES.get(decision, 1)
+
+    meta = {
+        "status": "ok",
+        "backend": BACKEND_NAME,
+        "gate": args.gate,
+        "decision": decision,
+        "consistency_fixed": consistency_fixed,
+        "verification_mode": args.verification_mode,
+        "model": model,
+        "effort": effort,
+        "mode": "read-only-no-tools",
+        "sandbox": True,
+        "tools_disabled": True,
+        "no_session_persistence": True,
+        "ephemeral": True,
+        "input_chars": len(prompt),
+        "inputs_sha256": inputs_sha256,
+        "conversation_id": envelope.get("session_id") or envelope.get("conversation_id"),
+        "session_id": envelope.get("session_id"),
+        "duration_sec": duration,
+        "num_turns": envelope.get("num_turns"),
+        "usage": envelope.get("usage"),
+        "total_cost_usd": envelope.get("total_cost_usd"),
+        "verdict_json": str(verdict_json_path),
+        "verdict_md": str(verdict_md_path),
+        "timestamp_utc": ts_utc,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    append_ledger(bridge_dir, {
+        "tool": "agy-gatekeeper",
+        "backend": BACKEND_NAME,
+        "gate": args.gate,
+        "decision": decision,
+        "model": model,
+        "effort": effort,
+        "input_chars": len(prompt),
+        "inputs_sha256": inputs_sha256,
+        "duration_sec": duration,
+        "usage": envelope.get("usage"),
+        "total_cost_usd": envelope.get("total_cost_usd"),
+        "timestamp_utc": ts_utc,
+    })
+
+    summary_out = {
+        "tool": "agy-gatekeeper",
+        "backend": BACKEND_NAME,
+        "gate": args.gate,
+        "decision": decision,
+        "model": model,
+        "effort": effort,
+        "input_chars": len(prompt),
+        "duration_sec": duration,
+        "verdict_json": str(verdict_json_path),
+        "verdict_md": str(verdict_md_path),
+    }
+    if args.gate == "stage1c_screen":
+        summary_out["recommended_for_pilot"] = verdict.get("recommended_for_pilot", [])
+        summary_out["deferred_not_server_verifiable"] = verdict.get("deferred_not_server_verifiable", [])
+        summary_out["killed_as_heuristic_or_jargon"] = verdict.get("killed_as_heuristic_or_jargon", [])
+        summary_out["killed_as_crowded_or_weak"] = verdict.get("killed_as_crowded_or_weak", [])
+    elif args.gate == "spec_fairness":
+        summary_out["iso_budget_fairness_ok"] = verdict.get("iso_budget_fairness_ok")
+        summary_out["missing_trivial_baselines"] = verdict.get("missing_trivial_baselines", [])
+    else:
+        summary_out["recommended_track"] = verdict.get("recommended_track")
+        summary_out["target_tier"] = verdict.get("target_tier")
+        summary_out["passes_method_bar"] = verdict.get("academic_bar_check", {}).get("passes_method_bar")
+        summary_out["hard_constraints_count"] = len(verdict.get("hard_constraints_for_next_round", []))
+
+    print(json.dumps(summary_out, ensure_ascii=False))
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

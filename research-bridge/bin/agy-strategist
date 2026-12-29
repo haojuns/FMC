@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""Read-only Antigravity strategist wrapper (v2: default Gemini 4 Carbon High + auto-fallback + flock + per-task sessions).
+
+Key guarantees (v2):
+  - Acquires exclusive `fcntl.flock` on `<bridge_root>/.agy_cli.lock` shared with `agy-gatekeeper`
+    so concurrent `agy` calls never collide or time out.
+  - Default model is `gemini-4-carbon-high` (1200s timeout; prompt-injected schema avoids CFG hang;
+    automatically falls back once to `--fallback-model` e.g. `gemini-4-carbon-medium` ONLY on timeout).
+  - Separates session files by task type (`strategist_session_id_<task_type>.txt`).
+  - Drops overwriting `strategist_output.{json,md}` aliases; records `inputs_sha256` and appends
+    decision/cost accounting to `.bridge/call_ledger.jsonl`.
+  - Supports `--opus-verdict` and `--consumed-test-ids` so `failure_replan` / `coupling_design`
+    mechanically inherit Opus hard constraints and cannot reuse consumed held-out traces.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_AGY_APP_BIN = "/Applications/Gemini.app/Contents/Helpers/agy"
+DEFAULT_MODEL = "gemini-4-carbon-high"
+DEFAULT_FALLBACK_MODEL = "gemini-4-carbon-medium"
+PLAN_TASK_TYPES = {
+    "gap_analysis",
+    "branch_plan",
+    "coupling_design",
+    "failure_replan",
+}
+STRUCTURED_TASK_TYPES = PLAN_TASK_TYPES | {"brainstorm"}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def append_ledger(bridge_dir: Path, entry: dict) -> None:
+    ledger = bridge_dir / "call_ledger.jsonl"
+    with ledger.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+@contextlib.contextmanager
+def agy_process_lock(bridge_root: Path):
+    lock_path = bridge_root / ".agy_cli.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def resolve_agy_bin() -> str:
+    env_bin = os.environ.get("AGY_CLI_PATH")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    which_bin = shutil.which("agy")
+    if which_bin:
+        return which_bin
+    if Path(DEFAULT_AGY_APP_BIN).is_file():
+        return DEFAULT_AGY_APP_BIN
+    sys.exit(
+        "ERROR: Could not locate `agy` CLI. Set AGY_CLI_PATH or verify Gemini.app helper exists."
+    )
+
+
+def resolve_input_path(raw: str, workdir: Path) -> Path:
+    p = Path(raw).expanduser()
+    if p.is_file():
+        return p.resolve()
+    p_in_work = workdir / raw
+    if p_in_work.is_file():
+        return p_in_work.resolve()
+    sys.exit(f"ERROR: input file not found: {raw}")
+
+
+def extract_structured_payload(envelope: dict) -> dict:
+    """Extract structured JSON from either envelope.structured_output or envelope.response text."""
+    structured = envelope.get("structured_output")
+    if isinstance(structured, dict):
+        return structured
+
+    resp = (envelope.get("response") or "").strip()
+    if not resp:
+        raise ValueError("empty response from agy")
+
+    # Strip optional markdown code fences
+    if resp.startswith("```"):
+        lines = resp.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        resp = "\n".join(lines).strip()
+
+    try:
+        obj = json.loads(resp)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    first = resp.find("{")
+    last = resp.rfind("}")
+    if first != -1 and last > first:
+        obj = json.loads(resp[first : last + 1])
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("could not parse JSON object from agy response")
+
+
+def validate_against_schema(obj: dict, schema: dict) -> list[str]:
+    """Lightweight stdlib validator for top-level & item required keys and enum fields."""
+    errors: list[str] = []
+    for k in schema.get("required", []):
+        if k not in obj:
+            errors.append(f"missing top-level required key `{k}`")
+    props = schema.get("properties", {})
+    for k, pspec in props.items():
+        if k not in obj:
+            continue
+        val = obj[k]
+        if "enum" in pspec and val not in pspec["enum"]:
+            errors.append(f"key `{k}`={val!r} not in enum {pspec['enum']}")
+        if pspec.get("type") == "array" and isinstance(val, list):
+            min_items = pspec.get("minItems", 0)
+            if len(val) < min_items:
+                errors.append(f"array `{k}` has {len(val)} items < minItems {min_items}")
+            item_spec = pspec.get("items", {})
+            if isinstance(item_spec, dict) and item_spec.get("type") == "object":
+                req_item = item_spec.get("required", [])
+                item_props = item_spec.get("properties", {})
+                for idx, it in enumerate(val):
+                    if not isinstance(it, dict):
+                        errors.append(f"`{k}[{idx}]` is not an object")
+                        continue
+                    for rk in req_item:
+                        if rk not in it:
+                            errors.append(f"`{k}[{idx}]` missing required key `{rk}`")
+                    for ik, ispec in item_props.items():
+                        if ik in it and "enum" in ispec and it[ik] not in ispec["enum"]:
+                            errors.append(f"`{k}[{idx}].{ik}`={it[ik]!r} not in enum {ispec['enum']}")
+    return errors
+def extract_json_envelope(stdout_text: str) -> dict:
+    stripped = stdout_text.strip()
+    if not stripped:
+        raise ValueError("empty stdout from agy")
+    try:
+        obj = json.loads(stripped)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    lines = stripped.splitlines()
+    for idx in range(len(lines) - 1, -1, -1):
+        candidate = lines[idx].strip()
+        if candidate.startswith("{") and candidate.endswith("}"):
+            try:
+                obj = json.loads(candidate)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+
+    first_brace = stripped.find("{")
+    last_brace = stripped.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        obj = json.loads(stripped[first_brace : last_brace + 1])
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("could not locate valid JSON envelope in agy stdout")
+
+
+def build_strategist_prompt(
+    task_type: str,
+    context_blocks: list[tuple[str, str]],
+    extra_prompt: str | None,
+    allow_workspace_read: bool,
+    is_resume: bool,
+    opus_constraints_block: str | None = None,
+    consumed_test_ids: list[str] | None = None,
+) -> str:
+    task_guidance = {
+        "brainstorm": (
+            "Task: Stage 1B First-Principles Brainstorming for Mobile + Agent systems (MobiCom/UbiComp/TMC; server-GPU verifiable).\n"
+            "PhD Research Scope (PRIORITIZE): On-device Adaptation (AI pipeline + Mobile constraints; data + model -> agent) across 3 core operations: "
+            "(1) Data collection, (2) Memory management (Memory/Storage/Isolation/Update constraints), (3) Model adaptation.\n"
+            "Rules:\n"
+            "- Anchor every idea in a REAL, meaningful, important, practical mobile/agent problem (NEVER a contrived benchmark-only toy bottleneck).\n"
+            "- Favor MINIMAL EFFECTIVE DESIGN specific to the target mobile/agent application: every component must map 1-to-1 to a concrete challenge; NEVER pad complexity or bolt on generic ML tricks.\n"
+            "- Be bold in mechanism and problem framing, NEVER in decorative buzzwords (and do NOT write defensive boilerplate essays trying to pre-rebut reviewers).\n"
+            "- AVOID thin/boring ideas: do NOT propose mere single RL-reward/loss tweaks (e.g. generic prefill reward swap) or problems already 80% solved by a 10-line filtering rule; every idea must have rich mobile-focused design space.\n"
+            "- Generate >=4 distinct ideas (>=2 `steady`, >=2 `wild_card`) using these 4 `question_axis` values:\n"
+            "  1. `cost_function_rewrite` (change the dominant latency/memory/token cost term)\n"
+            "  2. `information_lower_bound` (skip/compress/reuse via measurable workload redundancy)\n"
+            "  3. `contract_boundary_shift` (rewrite I/O, planning, or execution boundary)\n"
+            "  4. `zero_nn_substitution` (replace heavy neural component with formal statistical/combinatorial/static primitive)\n"
+            "- Pick one primary `codebook_v3_engine` (`SET|GOAL|INS|MECH|CAP|BOUND|XFER|PRIN|INFRA`; `MECH` is valid).\n"
+            "- Keep each field concise (1-2 crisp plain sentences, no fluff).\n"
+            "- Prefer `verifiability='gpu_proxy_ok'` when feasible; tag `needs_device`/`needs_user_study` honestly otherwise."
+        ),
+        "gap_analysis": (
+            "Task mode: GAP ANALYSIS (Route A: CCF-A open-source paper -> Mobile+Agent reality gap).\n"
+            "Deeply analyze which server-centric assumptions break under mobile/agent constraints "
+            "and can be measured honestly on our GPU server without fabricated analytic formulas."
+        ),
+        "branch_plan": (
+            "Task mode: ROUND 1 ORTHOGONAL BRANCH PLAN.\n"
+            "Propose 3-4 genuinely orthogonal MINIMAL EFFECTIVE DESIGN routes to attack the validated bottleneck. "
+            "Reject both pure engineering hacks AND over-engineered complexity that has a simpler, more intuitive alternative. "
+            "Every route MUST carry: closely related-work anchor & why simple adaptation fails, specific target-application challenge, "
+            "principled core idea mapped 1-to-1 to that challenge, explicit equal-budget overhead accounting, deadliest trivial + simple-adaptation baseline comparison, "
+            "and a numeric kill condition."
+        ),
+        "coupling_design": (
+            "Task mode: ROUND 2 DUAL-MECHANISM COUPLING DESIGN.\n"
+            "Given Round 1 audited winner (Mechanism 1 / Anchor) and empirical residual-bottleneck diagnosis, "
+            "propose ONLY minimal-effective Mechanism 2 (Synergy) directions strictly forced by the measured residual bottleneck "
+            "(NEVER pad M2 for module count; if a simpler intuitive fix solves the residual bottleneck, say so honestly), "
+            "forming a single bidirectionally coupled, application-specific framework matching AdaShadow / TaskIT / Kollect / RunFerence / Agent-X granularity."
+        ),
+        "failure_replan": (
+            "Task mode: FAILURE ATTRIBUTION & RESOURCE REALLOCATION.\n"
+            "Synthesize audited failures and negative lessons across routes, explain root causes honestly, "
+            "STRICTLY obey all Opus gatekeeper hard constraints and required kill thresholds, "
+            "NEVER reuse previously evaluated held-out test trace IDs, and propose clean diagnostic or pivot routes."
+        ),
+        "freeform": (
+            "Task mode: DEEP RESEARCH STRATEGY.\n"
+            "Provide rigorous, concise, evidence-grounded strategic analysis in Markdown."
+        ),
+    }[task_type]
+
+    tool_rule = (
+        "You are strictly READ-ONLY. Do NOT modify, create, or delete any files, and do NOT run mutating commands. "
+        "Prefer using the provided context directly; inspect additional files in the current workspace only if strictly needed."
+        if allow_workspace_read
+        else "You are strictly READ-ONLY. Do NOT call tools or modify files; rely solely on the provided context below."
+    )
+
+    parts = [
+        "You are the Chief Research Strategist (Gemini 4 Carbon) for a Mobile + Agent systems lab targeting "
+        "MobiCom / MobiSys / SenSys / UbiComp (and TMC fallback). Current validation runs on GPU servers.",
+        tool_rule,
+        task_guidance,
+    ]
+    if is_resume:
+        parts.append("This is a follow-up turn resuming your previous strategy session for this task type.")
+    if opus_constraints_block:
+        parts.append(
+            "## MANDATORY OPUS GATEKEEPER CONSTRAINTS (MUST BE OBEYED VERBATIM)\n"
+            "You MUST inherit every constraint and kill threshold below. Any route violating them will be mechanically rejected:\n"
+            + opus_constraints_block
+        )
+    if consumed_test_ids:
+        parts.append(
+            "## CONSUMED HELD-OUT TEST TRACE IDS (DO NOT REUSE FOR VALIDATION)\n"
+            f"The following trace IDs have ALREADY been viewed/evaluated and may ONLY be used as dev data, NEVER as held-out acceptance test data: {consumed_test_ids}"
+        )
+    if task_type in PLAN_TASK_TYPES:
+        parts.append(
+            f"Record `task_type` as `{task_type}`. Keep every field concrete, falsifiable, and grounded in audited evidence."
+        )
+    elif task_type == "brainstorm":
+        parts.append("Answer in a single turn with concise, concrete, non-redundant fields.")
+
+    for label, content in context_blocks:
+        parts.append(f"## Context File: {label}\n{content}")
+
+    if extra_prompt:
+        parts.append(f"## Instruction\n{extra_prompt}")
+
+    return "\n\n".join(parts)
+
+
+def render_brainstorm_markdown(data: dict) -> str:
+    lines = [
+        "# Carbon Divergent Brainstorm (`brainstorm`)",
+        "",
+        "## Source Summary",
+        data.get("source_summary", ""),
+        "",
+        "## Broken Server Assumptions on Mobile",
+    ]
+    for item in data.get("broken_server_assumptions", []):
+        lines.append(f"- {item}")
+    lines.extend(["", "## Candidate Ideas (Steady + Wild-Card)", ""])
+    for idea in data.get("ideas", []):
+        tag = "WILD-CARD" if idea.get("style") == "wild_card" else "STEADY"
+        lines.extend([
+            f"### [{tag} | {idea.get('codebook_v3_engine')} | {idea.get('target_track')} | {idea.get('verifiability')}] {idea.get('idea_id')}: {idea.get('title')}",
+            f"- **Question Axis**: `{idea.get('question_axis')}`",
+            f"- **Plain-Language Reversal**: {idea.get('plain_language_reversal', '')}",
+            f"- **Q1 Deleted-Claim Loss**: {idea.get('deleted_claim_loss', '')}",
+            f"- **Q2 Distinguishing Control**: {idea.get('distinguishing_control', '')}",
+            f"- **First Falsifiable Observation**: {idea.get('first_falsifiable_observation', '')}",
+            "",
+        ])
+    return "\n".join(lines)
+
+
+def render_plan_markdown(data: dict) -> str:
+    lines = [
+        f"# Carbon Strategist Plan (`{data.get('task_type', 'unknown')}`)",
+        "",
+        f"- **Recommended Track**: `{data.get('recommended_track', 'Undecided')}`",
+        f"- **Executive Summary**: {data.get('executive_summary', '')}",
+        "",
+        "## Mobile Constraint Contradiction",
+        data.get("mobile_constraint_contradiction", ""),
+        "",
+        "## Proposed Orthogonal Routes",
+    ]
+    for route in data.get("proposed_routes", []):
+        lines.extend([
+            f"### {route.get('route_id', '?')}: {route.get('name', '')}",
+            f"- **Related Work Anchor**: {route.get('related_work_anchor', '')}",
+            f"- **Broken Assumption / Challenge**: {route.get('broken_assumption_challenge', '')}",
+            f"- **Core Observation & Idea**: {route.get('core_observation_and_idea', '')}",
+            f"- **Primary Metric**: {route.get('primary_metric', '')}",
+            f"- **Overhead to Measure**: {route.get('overhead_to_measure', '')}",
+            f"- **Kill Condition**: {route.get('kill_condition', '')}",
+            "",
+        ])
+    lines.extend([
+        "## Coupling Hypothesis (Toward Dual-Mechanism Framework)",
+        data.get("coupling_hypothesis", ""),
+        "",
+        "## Negative Lessons Used",
+    ])
+    neg = data.get("negative_lessons_used", [])
+    if neg:
+        for item in neg:
+            lines.append(f"- {item}")
+    else:
+        lines.append("- None")
+    lines.extend([
+        "",
+        "## Recommended Next Step",
+        data.get("recommended_next_step", ""),
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run read-only Gemini 4 Carbon strategist via Antigravity CLI (`agy`) with flock."
+    )
+    parser.add_argument("workdir", help="Idea or run directory (artifacts written to <workdir>/.bridge/).")
+    parser.add_argument(
+        "--task-type",
+        default="branch_plan",
+        choices=[
+            "brainstorm",
+            "gap_analysis",
+            "branch_plan",
+            "coupling_design",
+            "failure_replan",
+            "freeform",
+        ],
+        help="Strategy task type (default: branch_plan).",
+    )
+    parser.add_argument(
+        "-i",
+        "--input-file",
+        action="append",
+        default=[],
+        help="Input context file (repeatable; relative to cwd or workdir).",
+    )
+    parser.add_argument(
+        "--opus-verdict",
+        help="Optional Opus verdict JSON whose hard_constraints_for_next_round & required_kill_thresholds must be inherited.",
+    )
+    parser.add_argument(
+        "--consumed-test-ids",
+        help="Optional path to trace_ledger.json (or comma-separated IDs) that must NOT be reused as held-out test data.",
+    )
+    parser.add_argument("--prompt", help="Inline instruction for the strategist.")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Antigravity model ID (default: {DEFAULT_MODEL}).")
+    parser.add_argument(
+        "--fallback-model",
+        default=DEFAULT_FALLBACK_MODEL,
+        help=f"Optional fallback model used once ONLY if primary model times out (default: {DEFAULT_FALLBACK_MODEL}; pass '' to disable).",
+    )
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Resume strategist conversation ID, or omit ID to reuse .bridge/strategist_session_id_<task_type>.txt.",
+    )
+    parser.add_argument(
+        "--allow-workspace-read",
+        action="store_true",
+        help="Allow strategist to inspect other read-only files in workdir beyond injected inputs.",
+    )
+    parser.add_argument("--timeout", type=int, default=1200, help="Command timeout in seconds (default: 1200).")
+    args = parser.parse_args()
+
+    workdir = Path(args.workdir).expanduser().resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    bridge_dir = workdir / ".bridge"
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+
+    inputs_sha256: dict[str, str] = {}
+    context_blocks: list[tuple[str, str]] = []
+    for raw_path in args.input_file:
+        p = resolve_input_path(raw_path, workdir)
+        inputs_sha256[p.name] = sha256_file(p)
+        context_blocks.append((p.name, p.read_text(encoding="utf-8").strip()))
+
+    opus_constraints_block: str | None = None
+    opus_verdict_sha256: str | None = None
+    if args.opus_verdict:
+        ov_path = resolve_input_path(args.opus_verdict, workdir)
+        opus_verdict_sha256 = sha256_file(ov_path)
+        inputs_sha256[f"opus_verdict:{ov_path.name}"] = opus_verdict_sha256
+        ov = json.loads(ov_path.read_text(encoding="utf-8"))
+        c_lines = [
+            f"- Opus Decision: {ov.get('decision')}",
+            f"- One-Line Verdict: {ov.get('one_line_verdict', '')}",
+            "- Hard Constraints:",
+        ]
+        for c in ov.get("hard_constraints_for_next_round", []) or ["(see next_actions)"]:
+            c_lines.append(f"  * {c}")
+        c_lines.append("- Required Kill Thresholds:")
+        for k in ov.get("required_kill_thresholds", []) or ["(equal-budget comparison required)"]:
+            c_lines.append(f"  * {k}")
+        if ov.get("next_actions"):
+            c_lines.append("- Opus Next Actions:")
+            for a in ov["next_actions"]:
+                c_lines.append(f"  * {a}")
+        opus_constraints_block = "\n".join(c_lines)
+
+    consumed_ids: list[str] = []
+    if args.consumed_test_ids:
+        cid_p = Path(args.consumed_test_ids).expanduser()
+        if cid_p.is_file():
+            ledger = json.loads(cid_p.read_text(encoding="utf-8"))
+            consumed_ids = [str(x) for x in ledger.get("consumed_heldout_ids", [])]
+            inputs_sha256[cid_p.name] = sha256_file(cid_p)
+        else:
+            consumed_ids = [s.strip() for s in args.consumed_test_ids.split(",") if s.strip()]
+
+    if not context_blocks and not args.prompt:
+        sys.exit("ERROR: Provide at least one --input-file and/or --prompt.")
+
+    is_resume = args.resume is not None
+    session_id = None
+    session_file = bridge_dir / f"strategist_session_id_{args.task_type}.txt"
+    if is_resume:
+        if args.resume == "auto":
+            if not session_file.is_file():
+                sys.exit(f"ERROR: --resume auto requested but {session_file} does not exist.")
+            session_id = session_file.read_text(encoding="utf-8").strip()
+        else:
+            session_id = args.resume.strip()
+
+    use_schema = args.task_type in STRUCTURED_TASK_TYPES
+    bridge_root = Path(__file__).resolve().parent.parent
+    schema_name = (
+        "strategist_brainstorm.schema.json"
+        if args.task_type == "brainstorm"
+        else "strategist_plan.schema.json"
+    )
+    schema_path = bridge_root / "schemas" / schema_name
+    if use_schema and not schema_path.is_file():
+        sys.exit(f"ERROR: strategist schema missing: {schema_path}")
+
+    schema_text = ""
+    schema_obj: dict = {}
+    if use_schema:
+        schema_text = schema_path.read_text(encoding="utf-8").strip()
+        schema_obj = json.loads(schema_text)
+
+    prompt = build_strategist_prompt(
+        task_type=args.task_type,
+        context_blocks=context_blocks,
+        extra_prompt=args.prompt,
+        allow_workspace_read=args.allow_workspace_read,
+        is_resume=is_resume,
+        opus_constraints_block=opus_constraints_block,
+        consumed_test_ids=consumed_ids or None,
+    )
+    if use_schema:
+        prompt += (
+            "\n\n## STRICT OUTPUT FORMAT\n"
+            "Return ONLY a single raw valid JSON object (no markdown code fences, no commentary before or after) "
+            "strictly conforming to this JSON Schema:\n"
+            + schema_text
+        )
+
+    agy_bin = resolve_agy_bin()
+    # NOTE: Do NOT pass `--json-schema` to `agy` for Carbon models — empirical testing showed
+    # nested multi-enum array CFGs hang >300s in `agy`, whereas prompt-injected schema + Python
+    # validation completes cleanly with full structural guarantees.
+    def _build_cmd(model_id: str, timeout_sec: int) -> list[str]:
+        c = [
+            agy_bin,
+            "--model",
+            model_id,
+            "--sandbox",
+            "--disable-slash-commands",
+            "--print-timeout",
+            f"{timeout_sec}s",
+            "--output-format",
+            "json",
+        ]
+        if session_id:
+            c.extend(["--conversation", session_id])
+        c.extend(["-p", prompt])
+        return c
+
+    raw_path = bridge_dir / f"strategist_raw_{args.task_type}.json"
+    stderr_path = bridge_dir / f"strategist_stderr_{args.task_type}.log"
+    meta_path = bridge_dir / f"strategist_meta_{args.task_type}.json"
+    out_json_path = bridge_dir / f"strategist_output_{args.task_type}.json"
+    out_md_path = bridge_dir / f"strategist_output_{args.task_type}.md"
+
+    attempts: list[tuple[str, int]] = [(args.model, args.timeout)]
+    fb = (args.fallback_model or "").strip()
+    if fb and fb != args.model:
+        attempts.append((fb, min(args.timeout, 900)))
+
+    active_model = args.model
+    proc: subprocess.CompletedProcess[str] | None = None
+    start = time.time()
+    for idx_att, (cand_model, cand_timeout) in enumerate(attempts):
+        active_model = cand_model
+        cmd = _build_cmd(cand_model, cand_timeout)
+        att_start = time.time()
+        try:
+            with agy_process_lock(bridge_root):
+                proc = subprocess.run(
+                    cmd,
+                    text=True,
+                    capture_output=True,
+                    cwd=str(workdir),
+                    timeout=cand_timeout + 20,
+                )
+        except subprocess.TimeoutExpired as exc:
+            att_dur = round(time.time() - att_start, 2)
+            ts_utc = datetime.now(timezone.utc).isoformat()
+            raw_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            raw_path.write_text(raw_out, encoding="utf-8")
+            stderr_path.write_text(raw_err, encoding="utf-8")
+            append_ledger(bridge_dir, {
+                "tool": "agy-strategist",
+                "task_type": args.task_type,
+                "status": "timeout_fallback" if idx_att + 1 < len(attempts) else "timeout",
+                "model": cand_model,
+                "duration_sec": att_dur,
+                "timestamp_utc": ts_utc,
+            })
+            if idx_att + 1 < len(attempts):
+                sys.stderr.write(
+                    f"WARN: agy-strategist ({cand_model}) timed out after {cand_timeout}s; falling back once to {attempts[idx_att + 1][0]}.\n"
+                )
+                continue
+            meta = {
+                "status": "timeout",
+                "exit_code": 124,
+                "task_type": args.task_type,
+                "model": cand_model,
+                "resumed": is_resume,
+                "conversation_id": session_id,
+                "inputs_sha256": inputs_sha256,
+                "opus_verdict_sha256": opus_verdict_sha256,
+                "duration_sec": round(time.time() - start, 2),
+                "timestamp_utc": ts_utc,
+            }
+            meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            sys.stderr.write(f"ERROR: agy-strategist timed out after {cand_timeout}s\n")
+            return 124
+        if proc.returncode == 124 and idx_att + 1 < len(attempts):
+            append_ledger(bridge_dir, {
+                "tool": "agy-strategist",
+                "task_type": args.task_type,
+                "status": "timeout_fallback",
+                "model": cand_model,
+                "duration_sec": round(time.time() - att_start, 2),
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            })
+            sys.stderr.write(
+                f"WARN: agy-strategist ({cand_model}) hit CLI print-timeout (exit 124); falling back once to {attempts[idx_att + 1][0]}.\n"
+            )
+            continue
+        break
+
+    assert proc is not None
+    args.model = active_model
+
+    duration = round(time.time() - start, 2)
+    stderr_path.write_text(proc.stderr or "", encoding="utf-8")
+    raw_path.write_text(proc.stdout or "", encoding="utf-8")
+
+    if proc.returncode != 0:
+        sys.stderr.write(f"ERROR: agy-strategist failed (exit={proc.returncode})\n")
+        if proc.stderr:
+            sys.stderr.write(proc.stderr[-1500:] + "\n")
+        return proc.returncode
+
+    try:
+        envelope = extract_json_envelope(proc.stdout or "")
+    except (ValueError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"ERROR: failed to parse agy JSON output: {exc}\n")
+        return 1
+
+    if envelope.get("status") != "SUCCESS":
+        sys.stderr.write(f"ERROR: agy returned non-success status: {envelope.get('status')}\n")
+        return 1
+
+    conv_id = envelope.get("conversation_id") or session_id
+    if conv_id:
+        session_file.write_text(str(conv_id) + "\n", encoding="utf-8")
+
+    usage = envelope.get("usage")
+    recommended_track = None
+    route_count = None
+    ts_utc = datetime.now(timezone.utc).isoformat()
+
+    if use_schema:
+        try:
+            structured = extract_structured_payload(envelope)
+        except (ValueError, json.JSONDecodeError) as exc:
+            sys.stderr.write(f"ERROR: agy response did not contain valid JSON object: {exc}\n")
+            return 1
+        val_errors = validate_against_schema(structured, schema_obj)
+        if val_errors:
+            sys.stderr.write("ERROR: structured output failed Python schema validation:\n- " + "\n- ".join(val_errors) + "\n")
+            return 1
+        if args.task_type in PLAN_TASK_TYPES:
+            structured["task_type"] = args.task_type
+            md_text = render_plan_markdown(structured)
+            recommended_track = structured.get("recommended_track")
+            route_count = len(structured.get("proposed_routes", []))
+        else:
+            md_text = render_brainstorm_markdown(structured)
+            ideas = structured.get("ideas", [])
+            route_count = len(ideas)
+            tracks = {i.get("target_track") for i in ideas if i.get("target_track")}
+            recommended_track = next(iter(tracks)) if len(tracks) == 1 else "Mixed"
+
+        # Bind cryptographic input hashes so chronological lineage is auditable.
+        structured_with_binding = {
+            **structured,
+            "_binding": {
+                "task_type": args.task_type,
+                "model": args.model,
+                "inputs_sha256": inputs_sha256,
+                "opus_verdict_sha256": opus_verdict_sha256,
+                "consumed_test_ids": consumed_ids,
+                "timestamp_utc": ts_utc,
+            },
+        }
+        out_json_path.write_text(
+            json.dumps(structured_with_binding, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        out_md_path.write_text(md_text, encoding="utf-8")
+    else:
+        response_text = (envelope.get("response") or "").strip() + "\n"
+        out_md_path.write_text(response_text, encoding="utf-8")
+
+    meta = {
+        "status": "ok",
+        "task_type": args.task_type,
+        "model": args.model,
+        "mode": "read-only-sandbox",
+        "sandbox": True,
+        "resumed": is_resume,
+        "conversation_id": conv_id,
+        "recommended_track": recommended_track,
+        "route_count": route_count,
+        "inputs_sha256": inputs_sha256,
+        "opus_verdict_sha256": opus_verdict_sha256,
+        "duration_sec": duration,
+        "num_turns": envelope.get("num_turns"),
+        "usage": usage,
+        "output_md": str(out_md_path),
+        "output_json": str(out_json_path) if use_schema else None,
+        "timestamp_utc": ts_utc,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    append_ledger(bridge_dir, {
+        "tool": "agy-strategist",
+        "task_type": args.task_type,
+        "status": "ok",
+        "model": args.model,
+        "route_count": route_count,
+        "inputs_sha256": inputs_sha256,
+        "duration_sec": duration,
+        "usage": usage,
+        "timestamp_utc": ts_utc,
+    })
+
+    print(json.dumps({
+        "tool": "agy-strategist",
+        "status": "ok",
+        "task_type": args.task_type,
+        "model": args.model,
+        "recommended_track": recommended_track,
+        "route_count": route_count,
+        "conversation_id": conv_id,
+        "duration_sec": duration,
+        "output_md": str(out_md_path),
+        "output_json": str(out_json_path) if use_schema else None,
+    }, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

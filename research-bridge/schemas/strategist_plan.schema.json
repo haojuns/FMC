@@ -1,0 +1,87 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CarbonStrategistOutput",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_type",
+    "recommended_track",
+    "executive_summary",
+    "mobile_constraint_contradiction",
+    "proposed_routes",
+    "coupling_hypothesis",
+    "negative_lessons_used",
+    "recommended_next_step"
+  ],
+  "properties": {
+    "task_type": {
+      "type": "string",
+      "enum": ["gap_analysis", "branch_plan", "coupling_design", "failure_replan"]
+    },
+    "recommended_track": {
+      "type": "string",
+      "enum": ["UbiComp", "MobiCom", "Undecided"]
+    },
+    "executive_summary": {
+      "type": "string"
+    },
+    "mobile_constraint_contradiction": {
+      "type": "string"
+    },
+    "proposed_routes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "route_id",
+          "name",
+          "related_work_anchor",
+          "broken_assumption_challenge",
+          "core_observation_and_idea",
+          "primary_metric",
+          "overhead_to_measure",
+          "kill_condition"
+        ],
+        "properties": {
+          "route_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "related_work_anchor": {
+            "type": "string"
+          },
+          "broken_assumption_challenge": {
+            "type": "string"
+          },
+          "core_observation_and_idea": {
+            "type": "string"
+          },
+          "primary_metric": {
+            "type": "string"
+          },
+          "overhead_to_measure": {
+            "type": "string"
+          },
+          "kill_condition": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "coupling_hypothesis": {
+      "type": "string"
+    },
+    "negative_lessons_used": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "recommended_next_step": {
+      "type": "string"
+    }
+  }
+}

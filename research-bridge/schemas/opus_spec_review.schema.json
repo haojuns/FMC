@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OpusSpecFairnessVerdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "gate",
+    "decision",
+    "recommended_track",
+    "one_line_verdict",
+    "iso_budget_fairness_ok",
+    "missing_trivial_baselines",
+    "motivation_artifact_risk",
+    "required_spec_patches",
+    "checked_artifacts"
+  ],
+  "properties": {
+    "gate": {
+      "type": "string",
+      "enum": ["spec_fairness"]
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["PROCEED", "REVISE", "DISCARD"]
+    },
+    "recommended_track": {
+      "type": "string",
+      "enum": ["UbiComp", "MobiCom", "TMC_from_UbiComp", "TMC_from_MobiCom", "Discard"]
+    },
+    "one_line_verdict": { "type": "string" },
+    "iso_budget_fairness_ok": { "type": "boolean" },
+    "missing_trivial_baselines": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "motivation_artifact_risk": { "type": "string" },
+    "required_spec_patches": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "checked_artifacts": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

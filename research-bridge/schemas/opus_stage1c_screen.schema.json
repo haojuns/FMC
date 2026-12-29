@@ -1,0 +1,145 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OpusStage1CScreenVerdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "gate",
+    "decision",
+    "summary",
+    "screened_ideas",
+    "recommended_for_pilot",
+    "deferred_not_server_verifiable",
+    "killed_as_heuristic_or_jargon",
+    "killed_as_crowded_or_weak",
+    "checked_artifacts"
+  ],
+  "properties": {
+    "gate": {
+      "type": "string",
+      "enum": ["stage1c_screen"]
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["PROCEED", "REVISE", "DISCARD"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "screened_ideas": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "idea_id",
+          "plain_language_core",
+          "codebook_v3_engine",
+          "phd_scope_fit",
+          "problem_significance_ok",
+          "problem_significance_assessment",
+          "minimal_effective_design_ok",
+          "minimal_design_assessment",
+          "simple_adaptation_rebuttal_ok",
+          "simple_adaptation_baseline",
+          "mobile_design_space_ok",
+          "design_space_assessment",
+          "deleted_claim_loss",
+          "distinguishing_control",
+          "passes_deletion_test",
+          "heuristic_or_routine_flag",
+          "deadliest_trivial_baseline",
+          "verifiability",
+          "first_falsifiable_observation",
+          "recommended_track",
+          "verdict",
+          "reason"
+        ],
+        "properties": {
+          "idea_id": { "type": "string" },
+          "plain_language_core": { "type": "string" },
+          "codebook_v3_engine": {
+            "type": "string",
+            "enum": [
+              "SET",
+              "GOAL",
+              "INS",
+              "MECH",
+              "CAP",
+              "BOUND",
+              "XFER",
+              "PRIN",
+              "INFRA",
+              "NONE_HEURISTIC_DISGUISE"
+            ]
+          },
+          "deleted_claim_loss": { "type": "string" },
+          "phd_scope_fit": {
+            "type": "string",
+            "enum": [
+              "core_data_collection",
+              "core_memory_management",
+              "core_model_adaptation",
+              "adjacent_agent_systems",
+              "out_of_scope"
+            ]
+          },
+          "mobile_design_space_ok": { "type": "boolean" },
+          "design_space_assessment": { "type": "string" },
+          "problem_significance_ok": { "type": "boolean" },
+          "problem_significance_assessment": { "type": "string" },
+          "minimal_effective_design_ok": { "type": "boolean" },
+          "minimal_design_assessment": { "type": "string" },
+          "simple_adaptation_rebuttal_ok": { "type": "boolean" },
+          "simple_adaptation_baseline": { "type": "string" },
+          "distinguishing_control": { "type": "string" },
+          "passes_deletion_test": { "type": "boolean" },
+          "heuristic_or_routine_flag": { "type": "boolean" },
+          "deadliest_trivial_baseline": { "type": "string" },
+          "verifiability": {
+            "type": "string",
+            "enum": ["gpu_proxy_ok", "needs_device", "needs_user_study"]
+          },
+          "first_falsifiable_observation": { "type": "string" },
+          "recommended_track": {
+            "type": "string",
+            "enum": ["UbiComp", "MobiCom", "TMC_only", "Discard"]
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "KEEP_TOP_CANDIDATE",
+              "KEEP_WILDCARD_TEST_FIRST",
+              "KEEP_QUICK_FALSIFY_30M",
+              "DEFER_NOT_SERVER_VERIFIABLE",
+              "KILL_HEURISTIC_OR_JARGON",
+              "KILL_CROWDED_OR_WEAK"
+            ]
+          },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "recommended_for_pilot": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "deferred_not_server_verifiable": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "killed_as_heuristic_or_jargon": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "killed_as_crowded_or_weak": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "checked_artifacts": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Isolated, snapshot-sandboxed, version-bound Codex auditor wrapper (GPT-6.3 Astra).
+
+Key guarantees (v2):
+  - Copies target workdir + explicit `--whitelist` files into a temporary isolated snapshot
+    under /tmp so relative paths like `../../pilot/task_spec.md` or sibling projects do not exist.
+  - Numbers every audit round (`audit_report_<phase>_r{N}.json`) and drops the overwriting
+    `audit_report.json` alias; maintains `.bridge/audit_index.json` with `spec_sha256` and
+    artifact SHA-256 bindings.
+  - Supports 3 phases:
+      * `precheck`  : 1-round default spec audit; r2 (if invoked) ONLY verifies prior open P0s.
+      * `postcheck` : Full verification against code/logs/metrics (max 2 rounds -> exit 3 tiebreak).
+      * `kill_check`: Bounded fast audit for KILLED routes verifying whether kill was real vs. bug.
+  - Exit codes: 0=AUDIT_PASS, 2=AUDIT_REJECT, 3=TIEBREAK_REQUIRED (exceeded max rounds), 124=timeout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_CODEX_APP_BIN = (
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
+    "CodexCLI.app/Contents/MacOS/codex"
+)
+DEFAULT_MODEL = "gpt-6.3-astra"
+DEFAULT_EFFORT = "max"
+DEFAULT_EFFORT_BY_PHASE = {
+    "precheck": "max",
+    "kill_check": "max",
+    "postcheck": "max",
+}
+
+DEFAULT_MAX_ROUNDS = {
+    "precheck": 1,
+    "postcheck": 2,
+    "kill_check": 1,
+}
+
+SNAPSHOT_IGNORE_DIRS = {"__pycache__", ".git", ".venv", "venv", "node_modules"}
+ESCAPE_RE = re.compile(r"(?:\.\./\.\.|/Users/[^/\s]+/Library/Mobile Documents)")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def append_ledger(bridge_dir: Path, entry: dict) -> None:
+    ledger = bridge_dir / "call_ledger.jsonl"
+    with ledger.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def resolve_codex_bin() -> str:
+    env_bin = os.environ.get("CODEX_CLI_PATH")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    which_bin = shutil.which("codex")
+    if which_bin:
+        return which_bin
+    if Path(DEFAULT_CODEX_APP_BIN).is_file():
+        return DEFAULT_CODEX_APP_BIN
+    sys.exit("ERROR: Could not locate codex CLI. Set CODEX_CLI_PATH or install `codex`.")
+
+
+def parse_usage_and_isolation(jsonl_text: str, snapshot_dir: Path) -> tuple[dict | None, list[str]]:
+    usage = None
+    violations: list[str] = []
+    snap_str = str(snapshot_dir)
+    for line in jsonl_text.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            evt = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if evt.get("type") == "turn.completed" and isinstance(evt.get("usage"), dict):
+            usage = evt["usage"]
+        raw = json.dumps(evt, ensure_ascii=False)
+        if ("command_execution" in raw or "cmd" in raw) and ESCAPE_RE.search(raw):
+            if snap_str not in raw:
+                violations.append(raw[:240])
+    return usage, violations[:10]
+
+
+def build_snapshot(workdir: Path, task_file: Path, whitelists: list[Path]) -> Path:
+    snap_root = Path(tempfile.mkdtemp(prefix="codex_audit_snap_")).resolve()
+
+    def ignore_fn(src: str, names: list[str]) -> set[str]:
+        ignored: set[str] = set()
+        src_p = Path(src)
+        for name in names:
+            if name in SNAPSHOT_IGNORE_DIRS:
+                ignored.add(name)
+            elif src_p.name == ".bridge" and name.startswith(("auditor_", "worker_events", "call_ledger")):
+                ignored.add(name)
+        return ignored
+
+    shutil.copytree(workdir, snap_root / "workspace", ignore=ignore_fn, dirs_exist_ok=True)
+    snap_ws = snap_root / "workspace"
+
+    # Ensure task_file is present inside snapshot even if passed from outside workdir
+    try:
+        task_file.relative_to(workdir)
+    except ValueError:
+        shutil.copy2(task_file, snap_ws / task_file.name)
+
+    if whitelists:
+        wl_dir = snap_ws / "_whitelist"
+        wl_dir.mkdir(parents=True, exist_ok=True)
+        for wp in whitelists:
+            shutil.copy2(wp, wl_dir / wp.name)
+
+    return snap_ws
+
+
+def load_audit_index(index_path: Path) -> dict:
+    if index_path.is_file():
+        try:
+            data = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            pass
+    return {"phases": {}, "history": []}
+
+
+def find_prior_open_p0s(bridge_dir: Path, index: dict, phase: str) -> list[dict]:
+    info = index.get("phases", {}).get(phase)
+    if not isinstance(info, dict):
+        return []
+    rep_file = info.get("report_file")
+    if not rep_file:
+        return []
+    rp = Path(rep_file)
+    if not rp.is_file():
+        rp = bridge_dir / Path(rep_file).name
+    if not rp.is_file():
+        return []
+    try:
+        rep = json.loads(rp.read_text(encoding="utf-8"))
+        return rep.get("p0_blockers", []) if isinstance(rep, dict) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def resolve_default_whitelists(bridge_root: Path, whitelists: list[Path]) -> list[Path]:
+    """Attach read-only ENGINEERING_PITFALLS.md into snapshot `_whitelist/` without breaking /tmp isolation."""
+    resolved = list(whitelists)
+    seen = {p.resolve() for p in resolved}
+    pitfalls = (bridge_root.parent / "auto-research" / "prompts" / "ENGINEERING_PITFALLS.md").resolve()
+    if pitfalls.is_file() and pitfalls not in seen:
+        resolved.append(pitfalls)
+    return resolved
+
+
+def build_auditor_prompt(
+    phase: str,
+    effort: str,
+    round_num: int,
+    task_text: str,
+    extra_criteria: str | None,
+    prior_p0s: list[dict],
+    whitelist_names: list[str],
+) -> str:
+    isolation_notice = (
+        "ISOLATION RULE: You are auditing an isolated snapshot of ONE route workspace. "
+        "Inspect ONLY files inside the current directory (and `_whitelist/` if present). "
+        "Do NOT attempt to read parent directories or external workspace paths."
+    )
+    if whitelist_names:
+        isolation_notice += f" Whitelisted read-only reference files in `_whitelist/`: {whitelist_names}."
+    if "ENGINEERING_PITFALLS.md" in whitelist_names:
+        isolation_notice += (
+            " Also cross-check scripts and logs against the engineering tripwires in `_whitelist/ENGINEERING_PITFALLS.md`."
+        )
+
+    if phase == "precheck":
+        if round_num > 1 and prior_p0s:
+            role_block = (
+                "You are an independent, read-only Adversarial Research Auditor performing a BOUNDED RE-PRECHECK (Round 2).\n"
+                "CRITICAL ANTI-LOOP RULE: Check ONLY whether the previously listed P0 blockers below are cleanly resolved in the updated spec. "
+                "Do NOT invent brand-new unrelated P0 blockers unless a fix directly introduced a fatal contradiction.\n"
+                f"Previously open P0 blockers to verify:\n{json.dumps(prior_p0s, indent=2, ensure_ascii=False)}\n"
+                "Set `verdict` to `AUDIT_REJECT` iff any blocker remains unresolved; otherwise `AUDIT_PASS`."
+            )
+        else:
+            role_block = (
+                "You are an independent, read-only Adversarial Research Auditor performing a PRE-EXECUTION SPEC CHECK.\n"
+                "Inspect the task specification and files in this snapshot to detect fatal flaws BEFORE compute is spent:\n"
+                "- Ambiguous or unmeasurable success metrics / missing overhead or iso-budget accounting\n"
+                "- Unfair baseline setup, missing deadliest trivial baseline, data leakage risk, or circular evaluation\n"
+                "- Missing held-out split lock or contradiction with required metrics schema\n"
+                "Severity policy (strict):\n"
+                "- Put ONLY concrete, high-impact blockers that would invalidate the experiment into `p0_blockers`.\n"
+                "- Put minor improvements or stylistic notes into `p1_suggestions`.\n"
+                "- Set `verdict` to `AUDIT_REJECT` if and only if `p0_blockers` is non-empty; otherwise `AUDIT_PASS`."
+            )
+    elif phase == "kill_check":
+        role_block = (
+            "You are an independent, read-only Adversarial Research Auditor performing a BOUNDED KILL-VALIDITY AUDIT (`kill_check`).\n"
+            "This route triggered `kill_condition_triggered: true`. Your ONLY job is to answer ONE question quickly and decisively:\n"
+            "  **Was this stop/kill legitimately caused by the method failing under fair measurement, OR was it caused by a P0 implementation/measurement bug?**\n"
+            "Check specifically:\n"
+            "- Code bugs in the method, trigger calibration, indexing/off-by-one, or baseline hygiene that caused a false kill\n"
+            "- Arithmetic/logging mismatches between `run.log` and `metrics.json`\n"
+            "Put ONLY bugs that invalidate the kill conclusion into `p0_blockers` (so we know whether to fix & re-run vs. archive honestly to negatives/).\n"
+            "Set `verdict` to `AUDIT_PASS` if the kill conclusion is trustworthy (P0=0), or `AUDIT_REJECT` if P0 bugs make the kill invalid."
+        )
+    else:
+        followup_clause = ""
+        if round_num > 1 and prior_p0s:
+            followup_clause = (
+                "\nRE-AUDIT FOCUS (Round 2): Prioritize verifying closure of prior P0 blockers:\n"
+                + json.dumps(prior_p0s, indent=2, ensure_ascii=False)
+            )
+        role_block = (
+            "You are an independent, read-only Adversarial Research Auditor performing a POST-EXECUTION AUDIT.\n"
+            "You have NO prior conversation with the worker. Do NOT trust claims in prose—verify directly against code, "
+            "scripts, raw logs (`run.log`), and `metrics.json` in this snapshot.\n"
+            "Check strictly for:\n"
+            "- Metric calculation errors, off-by-one/alignment bugs, or mismatches between logs/code and metrics.json\n"
+            "- Non-iso-budget comparisons (e.g., comparing accuracy across >10% different KV bytes read without flagging)\n"
+            "- Data leakage, held-out test contamination, teacher-forced proxy misrepresented as task success, or weakened baselines\n"
+            "- Missing overhead accounting, analytic latency disguised as measured latency, or unreleased baseline memory artifacts\n"
+            "- Non-reproducibility or unexecuted/mocked outputs\n"
+            "Severity policy (strict):\n"
+            "- Put ONLY concrete, evidenced fatal flaws into `p0_blockers` (each MUST cite exact file/line/log evidence).\n"
+            "- Put non-blocking polish items into `p1_suggestions`.\n"
+            "- Set `verdict` to `AUDIT_REJECT` if and only if `p0_blockers` is non-empty; otherwise `AUDIT_PASS`."
+            f"{followup_clause}"
+        )
+
+    parts = [
+        isolation_notice,
+        role_block,
+        f"Record `phase` as `{phase}` and `reasoning_effort` as `{effort}` in your JSON output.",
+        f"## Task Specification\n{task_text}",
+    ]
+    if extra_criteria:
+        parts.append(f"## Extra Audit Focus\n{extra_criteria}")
+    return "\n\n".join(parts)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run a snapshot-isolated, version-bound GPT-6.3 Astra auditor via Codex CLI."
+    )
+    parser.add_argument("workdir", help="Task directory or git worktree to audit (read-only snapshot).")
+    parser.add_argument("--task-file", required=True, help="Path to task specification file.")
+    parser.add_argument(
+        "--phase",
+        default="postcheck",
+        choices=["precheck", "postcheck", "kill_check"],
+        help="Audit phase: precheck, postcheck, or kill_check (bounded stop-validity audit).",
+    )
+    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Model slug (default: {DEFAULT_MODEL}).")
+    parser.add_argument(
+        "--effort",
+        default=None,
+        choices=["low", "medium", "high", "xhigh", "max"],
+        help="Reasoning effort (default: max across precheck, kill_check, and postcheck).",
+    )
+    parser.add_argument(
+        "--whitelist",
+        action="append",
+        default=[],
+        help="Optional read-only external file(s) copied into snapshot `_whitelist/` (repeatable).",
+    )
+    parser.add_argument(
+        "--max-rounds",
+        type=int,
+        default=None,
+        help="Max audit rounds before returning exit 3 (TIEBREAK_REQUIRED). Defaults: precheck=1, postcheck=2, kill_check=1.",
+    )
+    parser.add_argument("--criteria", help="Optional extra audit criteria appended to the prompt.")
+    parser.add_argument("--timeout", type=int, default=900, help="Command timeout in seconds (default: 900).")
+    args = parser.parse_args()
+    if args.effort is None:
+        args.effort = DEFAULT_EFFORT_BY_PHASE.get(args.phase, DEFAULT_EFFORT)
+
+    workdir = Path(args.workdir).expanduser().resolve()
+    if not workdir.is_dir():
+        sys.exit(f"ERROR: workdir does not exist: {workdir}")
+
+    tf = Path(args.task_file).expanduser()
+    if not tf.is_absolute() and not tf.exists():
+        tf_in_work = workdir / args.task_file
+        if tf_in_work.exists():
+            tf = tf_in_work
+    if not tf.is_file():
+        sys.exit(f"ERROR: task file not found: {args.task_file}")
+    tf_resolved = tf.resolve()
+    task_text = tf_resolved.read_text(encoding="utf-8").strip()
+    spec_sha256 = sha256_file(tf_resolved)
+
+    whitelists: list[Path] = []
+    for raw_wl in args.whitelist:
+        wp = Path(raw_wl).expanduser().resolve()
+        if not wp.is_file():
+            sys.exit(f"ERROR: whitelist file not found: {raw_wl}")
+        whitelists.append(wp)
+
+    bridge_root = Path(__file__).resolve().parent.parent
+    whitelists = resolve_default_whitelists(bridge_root, whitelists)
+    schema_path = bridge_root / "schemas" / "audit_report.schema.json"
+    if not schema_path.is_file():
+        sys.exit(f"ERROR: audit schema missing: {schema_path}")
+
+    bridge_dir = workdir / ".bridge"
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    index_path = bridge_dir / "audit_index.json"
+    index = load_audit_index(index_path)
+
+    prev_phase_info = index.get("phases", {}).get(args.phase, {})
+    round_num = int(prev_phase_info.get("latest_round", 0)) + 1
+    max_rounds = args.max_rounds if args.max_rounds is not None else DEFAULT_MAX_ROUNDS[args.phase]
+    prior_p0s = find_prior_open_p0s(bridge_dir, index, args.phase)
+
+    report_path = bridge_dir / f"audit_report_{args.phase}_r{round_num}.json"
+    events_path = bridge_dir / f"auditor_events_{args.phase}_r{round_num}.jsonl"
+    stderr_path = bridge_dir / f"auditor_stderr_{args.phase}_r{round_num}.log"
+    meta_path = bridge_dir / f"auditor_meta_{args.phase}_r{round_num}.json"
+
+    artifact_hashes: dict[str, str] = {"task_spec": spec_sha256}
+    for fname in ("metrics.json", "run.log", "repro_cmd.sh"):
+        fp = workdir / fname
+        if fp.is_file():
+            artifact_hashes[fname] = sha256_file(fp)
+    for wp in whitelists:
+        artifact_hashes[f"whitelist:{wp.name}"] = sha256_file(wp)
+
+    prompt = build_auditor_prompt(
+        phase=args.phase,
+        effort=args.effort,
+        round_num=round_num,
+        task_text=task_text,
+        extra_criteria=args.criteria,
+        prior_p0s=prior_p0s,
+        whitelist_names=[w.name for w in whitelists],
+    )
+    codex_bin = resolve_codex_bin()
+
+    snap_ws = build_snapshot(workdir, tf_resolved, whitelists)
+    snap_root = snap_ws.parent
+    tmp_out_report = snap_root / "codex_report_out.json"
+    snap_schema_path = snap_root / "audit_report.schema.json"
+    shutil.copy2(schema_path, snap_schema_path)
+
+    # Strip non-ASCII / host-path env vars (e.g. `_`, `OLDPWD`, `PWD` pointing into Chinese paths)
+    # that trigger Rust std::env::vars() panics inside macOS Codex sandbox sub-workers.
+    clean_env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in ("_", "OLDPWD", "PWD", "SHLVL"):
+            continue
+        try:
+            k.encode("ascii")
+            v.encode("ascii")
+            clean_env[k] = v
+        except UnicodeEncodeError:
+            continue
+    clean_env["PWD"] = str(snap_ws)
+    clean_env["LANG"] = "en_US.UTF-8"
+    clean_env["LC_ALL"] = "en_US.UTF-8"
+
+    cmd = [
+        codex_bin,
+        "exec",
+        "--ignore-user-config",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "-m",
+        args.model,
+        "-c",
+        f'model_reasoning_effort="{args.effort}"',
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        "memories.use_memories=false",
+        "-c",
+        "memories.generate_memories=false",
+        "-s",
+        "read-only",
+        "-C",
+        str(snap_ws),
+        "--output-schema",
+        str(snap_schema_path),
+        "--json",
+        "-o",
+        str(tmp_out_report),
+        "-",
+    ]
+
+    start = time.time()
+    try:
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=prompt,
+                text=True,
+                capture_output=True,
+                cwd=str(snap_ws),
+                env=clean_env,
+                timeout=args.timeout,
+            )
+        except subprocess.TimeoutExpired:
+            sys.stderr.write(f"ERROR: codex-auditor timed out after {args.timeout}s\n")
+            return 124
+
+        duration = round(time.time() - start, 2)
+        events_path.write_text(proc.stdout or "", encoding="utf-8")
+        stderr_path.write_text(proc.stderr or "", encoding="utf-8")
+        usage, iso_violations = parse_usage_and_isolation(proc.stdout or "", snap_ws)
+
+        if proc.returncode != 0 or not tmp_out_report.is_file():
+            sys.stderr.write(f"ERROR: codex-auditor failed (exit={proc.returncode})\n")
+            if proc.stderr:
+                sys.stderr.write(proc.stderr[-1500:] + "\n")
+            return proc.returncode or 1
+
+        try:
+            report = json.loads(tmp_out_report.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"ERROR: auditor produced invalid JSON: {exc}\n")
+            return 1
+    finally:
+        shutil.rmtree(snap_root, ignore_errors=True)
+
+    p0_count = len(report.get("p0_blockers", []))
+    p1_count = len(report.get("p1_suggestions", []))
+    verdict = report.get("verdict")
+    consistency_fixed = False
+    if p0_count > 0 and verdict != "AUDIT_REJECT":
+        report["verdict"] = "AUDIT_REJECT"
+        verdict = "AUDIT_REJECT"
+        consistency_fixed = True
+    elif verdict == "AUDIT_REJECT" and p0_count == 0:
+        # NEVER launder an explicit AUDIT_REJECT into AUDIT_PASS (e.g. when sandbox/reader failed).
+        report.setdefault("p0_blockers", []).append({
+            "id": "P0-AUDITOR-UNVERIFIED-REJECT",
+            "location": "auditor_snapshot",
+            "issue": "Auditor returned AUDIT_REJECT with empty p0_blockers (audit could not certify artifacts).",
+            "evidence": str(report.get("summary", ""))[:300],
+            "required_fix": "Resolve snapshot/read failure and re-run audit before trusting verdict.",
+        })
+        p0_count = len(report["p0_blockers"])
+        consistency_fixed = True
+    elif p0_count == 0 and verdict != "AUDIT_PASS":
+        report["verdict"] = "AUDIT_REJECT"
+        verdict = "AUDIT_REJECT"
+        consistency_fixed = True
+
+    ts_utc = datetime.now(timezone.utc).isoformat()
+    report_with_binding = {
+        **report,
+        "_binding": {
+            "round": round_num,
+            "max_rounds": max_rounds,
+            "spec_sha256": spec_sha256,
+            "artifact_hashes": artifact_hashes,
+            "snapshot_isolated": True,
+            "isolation_violations": iso_violations,
+            "timestamp_utc": ts_utc,
+        },
+    }
+    report_path.write_text(
+        json.dumps(report_with_binding, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    tiebreak_required = verdict != "AUDIT_PASS" and round_num >= max_rounds
+    exit_code = 0 if verdict == "AUDIT_PASS" else (3 if tiebreak_required else 2)
+
+    meta = {
+        "status": "ok",
+        "phase": args.phase,
+        "round": round_num,
+        "max_rounds": max_rounds,
+        "verdict": verdict,
+        "tiebreak_required": tiebreak_required,
+        "p0_count": p0_count,
+        "p1_count": p1_count,
+        "consistency_fixed": consistency_fixed,
+        "spec_sha256": spec_sha256,
+        "artifact_hashes": artifact_hashes,
+        "snapshot_isolated": True,
+        "isolation_violations": iso_violations,
+        "model": args.model,
+        "effort": args.effort,
+        "sandbox": "read-only-snapshot",
+        "ephemeral": True,
+        "duration_sec": duration,
+        "usage": usage,
+        "report_file": str(report_path),
+        "timestamp_utc": ts_utc,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    index.setdefault("phases", {})[args.phase] = {
+        "latest_round": round_num,
+        "verdict": verdict,
+        "p0_count": p0_count,
+        "p1_count": p1_count,
+        "effort": args.effort,
+        "spec_sha256": spec_sha256,
+        "artifact_hashes": artifact_hashes,
+        "report_file": str(report_path),
+        "meta_file": str(meta_path),
+        "tiebreak_required": tiebreak_required,
+        "timestamp_utc": ts_utc,
+    }
+    index.setdefault("history", []).append({
+        "phase": args.phase,
+        "round": round_num,
+        "verdict": verdict,
+        "p0_count": p0_count,
+        "spec_sha256": spec_sha256,
+        "report_file": str(report_path),
+        "timestamp_utc": ts_utc,
+    })
+    index_path.write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    append_ledger(bridge_dir, {
+        "tool": "codex-auditor",
+        "phase": args.phase,
+        "round": round_num,
+        "verdict": verdict,
+        "p0_count": p0_count,
+        "p1_count": p1_count,
+        "effort": args.effort,
+        "spec_sha256": spec_sha256,
+        "duration_sec": duration,
+        "usage": usage,
+        "timestamp_utc": ts_utc,
+    })
+
+    print(json.dumps({
+        "tool": "codex-auditor",
+        "phase": args.phase,
+        "round": round_num,
+        "max_rounds": max_rounds,
+        "verdict": verdict,
+        "tiebreak_required": tiebreak_required,
+        "p0_count": p0_count,
+        "p1_count": p1_count,
+        "spec_sha256": spec_sha256,
+        "snapshot_isolated": True,
+        "isolation_violations": len(iso_violations),
+        "model": args.model,
+        "effort": args.effort,
+        "duration_sec": duration,
+        "report_file": str(report_path),
+    }, ensure_ascii=False))
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

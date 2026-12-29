@@ -1,0 +1,72 @@
+# Mobile Constraint Proxy Profiles (Server-Only Verification Mode, v2)
+#
+# IMPORTANT VERIFICATION POLICY:
+#   Automated verification currently runs EXCLUSIVELY on 4-GPU / 8-GPU Linux servers
+#   (`cityu` / `cityu_2`), NOT on physical smartphones.
+#   Therefore:
+#     1. Primary evidence MUST use MEASURED server metrics (`latency_source: "measured_gpu"`):
+#        measured wall-clock latency (ms), measured peak GPU/KV memory (GiB), measured KV bytes
+#        read/written, measured tokens/FLOPs/tool turns, and real executable task success rate.
+#     2. Analytic mobile projections (`analytic_proxy`) are REFERENCE-ONLY secondary numbers and
+#        MUST NEVER replace measured GPU metrics or serve as the sole MobiCom latency proof.
+#     3. NEVER divide random page-fault bytes by sequential UFS bandwidth (`bytes / seq_gb_s`)!
+#        Random small-block reads (4KB-64KB, QD=1) are 10x-40x slower than sequential reads.
+
+verification_mode: "server_gpu_only"
+profile_origin: "published_spec_conservative_reference"
+
+profiles:
+  smartphone_flagship_12gb:
+    label: "Flagship Smartphone Reference Budget (12GB Unified RAM, batch=1)"
+    target_tracks: ["UbiComp", "MobiCom"]
+    model_size_range_params: "1.5B - 8B (INT4/INT8; spot-check critical thresholds in INT4)"
+    usable_app_ram_gb: 5.5            # Hard memory cap after OS + foreground/background apps + LMK margin
+    kv_plus_aux_budget_gb: 1.5        # Hard KV + auxiliary runtime budget (check on UNTRUNCATED traces!)
+    batch_size: 1                     # Strictly interactive single-user stream
+    ux_wait_budget_s: 2.0
+    # Secondary reference ranges ONLY (never mix into primary `measured_gpu` latency)
+    analytic_reference_only:
+      prefill_tok_per_s_range: [120.0, 220.0]
+      decode_tok_per_s_range: [15.0, 28.0]
+      ufs4_seq_read_gb_s_note: "2.8 GB/s applies ONLY to large contiguous sequential reads, NEVER random page faults"
+      ufs4_rand_qd1_4kb_mb_s_conservative: 45.0
+      ufs4_rand_qd1_64kb_mb_s_conservative: 180.0
+      thermal_throttle_derating: 0.70
+
+  personal_edge_laptop_24gb:
+    label: "Personal Edge Device / Laptop Reference Budget (16-24GB Unified RAM, batch=1)"
+    target_tracks: ["MobiCom", "UbiComp"]
+    model_size_range_params: "7B - 27B (INT4/Q4_K_M)"
+    usable_app_ram_gb: 16.0
+    kv_plus_aux_budget_gb: 4.0
+    batch_size: 1
+    ux_wait_budget_s: 5.0
+    analytic_reference_only:
+      prefill_tok_per_s_range: [250.0, 420.0]
+      decode_tok_per_s_range: [20.0, 35.0]
+      ssd_rand_qd1_4kb_mb_s_conservative: 70.0
+      ssd_rand_qd1_64kb_mb_s_conservative: 350.0
+      thermal_throttle_derating: 0.80
+
+  embedded_jetson_edge:
+    label: "Embedded Edge SoC Reference Budget (8-16GB Unified Memory, batch=1)"
+    target_tracks: ["MobiCom"]
+    model_size_range_params: "1.5B - 14B (INT4/INT8)"
+    usable_app_ram_gb: 6.5
+    kv_plus_aux_budget_gb: 2.0
+    batch_size: 1
+    ux_wait_budget_s: 3.0
+    analytic_reference_only:
+      prefill_tok_per_s_range: [150.0, 260.0]
+      decode_tok_per_s_range: [18.0, 30.0]
+      nvme_rand_qd1_64kb_mb_s_conservative: 200.0
+      thermal_throttle_derating: 0.75
+
+mandatory_accounting_rules:
+  - "Primary server evidence MUST set `latency_source: 'measured_gpu'` (actual CUDA-synced wall-clock, peak memory, KV bytes read, token/turn counts, and executable task success rate)."
+  - "NEVER report analytic UFS/bandwidth division formulas as measured latency; keep any mobile hardware projections strictly separate."
+  - "Equal-budget comparison is mandatory: `kv_bytes_read_frac` (or chosen `iso_budget_axis`) of method vs. baseline must match within +-10% whenever accuracy deltas are claimed."
+  - "Before claiming a memory or KV bottleneck (`bottleneck_exists: true`), run baseline hygiene cleanup (fix unreleased per-layer tensors) and measure on UNTRUNCATED workload lengths."
+  - "For methods sensitive to logit/entropy/activation precision, run at least one INT4 quantization spot-check on the decisive metric (do not assume BF16 thresholds transfer unchanged)."
+  - "Every reported latency MUST include auxiliary predictor, retrieval, parsing, serialization, scheduling, and cold-start overhead (`overhead_included: true`)."
+  - "Ideas whose FIRST falsifiable claim requires physical phone hardware (codec motion vectors, thermal throttling, battery) or human user studies MUST be marked `verifiability: needs_device | needs_user_study` and deferred out of the server-only GPU pipeline."

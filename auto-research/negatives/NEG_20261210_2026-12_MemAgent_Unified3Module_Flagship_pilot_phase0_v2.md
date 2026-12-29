@@ -1,0 +1,17 @@
+# 负样本与失败路线沉淀：`NEG_20261210_2026-12_MemAgent_Unified3Module_Flagship_pilot_phase0_v2`
+
+- **日期**：`2026-12-10`
+- **关联 Idea / 路线**：`2026-12_MemAgent_Unified3Module_Flagship` / `pilot/phase0_v2`
+- **源头论文与轨道**：`MemAgent: Reshaping Long-Context LLM with Multi-Conv RL-based Memory Agent (ICLR 2026 Oral, arXiv:2507.02259)` ｜ `MobiCom`
+- **失败阶段**：`pilot_phase0_v2`
+- **revoked**：`false`
+
+## 1. 关键实测数字（来自机器产物）
+- `bottleneck_exists`: `True`
+- `kill_condition_triggered`: `True`
+- `latency_source`: `measured_gpu`
+- `kv_bytes_read_frac`: `{"baseline": 1.0, "method": 0.01962602450551883}`
+- `delta_summary`: `{"full_mem_decode_share_of_e2e": 0.9389484535528849, "sp_overall_vs_full": 19.050489730426495, "sp_112k_vs_full": 17.80343163096059, "sp_vs_prompted_none": 3.401892105843799, "sp_vs_m1_only": 2.3107224641598245, "sp_vs_m1_m2": 1.2556078045793146, "sp_vs_m1_m3": 1.7030530972320097, "bf16_em_delta_vs_full_pp": -8.333333333333336, "bf16_f1_delta_vs_full_pp": -7.440476190476176, "bf16_em_delta_vs_minilm_pld_pp": 16.666666666666664, "bf16_f1_delta_vs_minilm_pld_pp": 13.93849206349207, "distinct_kv_footprint_frac": 0.01962602450551883, "distinct_kv_footprint_cut_pct": 98.03739754944812, "unbatched_query_kv_frac": 0.08385740632299545, "unbatched_query_kv_cut_pct": 91.61425936770046, "prefill_tok_frac_vs_full": 0.7282068190428485, "int4_sp_vs_full_int4": 3.9174011910050743, "int4_sp_vs_m1_int4": 1.620241106159531, "int4_em_delta_vs_full_int4_pp": -16.66666666666667, "int4_f1_delta_vs_full_int4_pp": -12.499999999999993, "int4_weights_gib": 5.164423942565918, "int4_unified_peak_alloc_gib": 6.322450160980225, "int4_unified_peak_reserved_gib": 6.484375}`
+
+## 2. 一句话死因与避坑教训
+- Certified adaptive dev kill_check r1 (AUDIT_PASS, 0 P0 / 1 P1, route=GUARD_PASS, provenance_status=OK) on cityu_2 GPU 2: (1) Pure AdaStat quantization-time feature standardization (zero INT4 labels, frozen BF16 w & tau=0.1344) restored INT4 cal_fit score median to 4 decimal places (+0.00843 BF16 -> -0.09376 raw INT4 -> +0.00837 AdaStat INT4; mean 0.1540 -> 0.0206 -> 0.1297), lifted INT4 gold recall +34.8pp (56.5% -> 91.3%), lifted INT4 F1 +7.96pp (53.75% -> 61.71%), achieved 0.9429 (BF16) vs 0.9423 (INT4) M1 AUROC, and beat offline causal_med (0.8445/0.8810); (2) 4x M2 (KEEP_FRAC=0.25) eliminated the 112K M2 F1 dip (hp112k_idx_4 recovered 0.000 -> 0.571; 98.04% decode KV cut, 5.164 GiB INT4 weights, 6.322/6.484 GiB INT4 peak VRAM across 12/12 streams; 100% exact INT4 spec parity 79/79 toks; BF16 spec parity first-diff at tok 100/106 per P1-01); (3) HotpotQA-56K hit 100% exact EM parity (66.67%==66.67%, hqa_v3b_row243 recovered). STILL KILLED on Gate 2 (-8.33pp BF16 EM [13/24 vs 15/24], -7.44pp BF16 F1 [66.27% vs 73.71%], -16.67pp INT4 EM [5/12 vs 7/12]), Gate 1 vs Prompted_NONE (3.40x < 4.0x due to wider 122/350 active rate), and gpu_excl=False (NVML coverage_complete=True across 889,563 samples [p50=10.11ms, p99=147.96ms, p99.9=202.77ms, max=1220.96ms] caught a real 12.55 GiB foreign intruder PID 2148903 at 13:48:21 UTC inflating BF16 Official_Full 166.44s -> 357.09s). Root cause exposed by persisted per-chunk M1 scores: the ONLY 2 EM misses in BOTH BF16 & INT4 are identical reverse-order 2-hop bridges where Hop 2 arrives BEFORE Hop 1 (hp112k_idx_5 c7<c13: c7=0.064 BF16/0.099 INT4 vs c13=0.829/0.739; 2wiki56k_2_61df8a82 c6<c8: c6=0.131/0.093 vs c8=0.603/0.643), proving forward-only threshold lowering hits a causal information barrier while adding distractor pollution.

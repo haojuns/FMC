@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CarbonDivergentBrainstorm",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "source_summary",
+    "broken_server_assumptions",
+    "ideas"
+  ],
+  "properties": {
+    "source_summary": {
+      "type": "string"
+    },
+    "broken_server_assumptions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "ideas": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "idea_id",
+          "title",
+          "style",
+          "codebook_v3_engine",
+          "question_axis",
+          "target_track",
+          "verifiability",
+          "plain_language_reversal",
+          "deleted_claim_loss",
+          "distinguishing_control",
+          "first_falsifiable_observation"
+        ],
+        "properties": {
+          "idea_id": { "type": "string" },
+          "title": { "type": "string" },
+          "style": {
+            "type": "string",
+            "enum": ["steady", "wild_card"]
+          },
+          "codebook_v3_engine": {
+            "type": "string",
+            "enum": ["SET", "GOAL", "INS", "MECH", "CAP", "BOUND", "XFER", "PRIN", "INFRA"]
+          },
+          "question_axis": {
+            "type": "string",
+            "enum": [
+              "cost_function_rewrite",
+              "information_lower_bound",
+              "contract_boundary_shift",
+              "zero_nn_substitution"
+            ]
+          },
+          "target_track": {
+            "type": "string",
+            "enum": ["UbiComp", "MobiCom"]
+          },
+          "verifiability": {
+            "type": "string",
+            "enum": ["gpu_proxy_ok", "needs_device", "needs_user_study"]
+          },
+          "plain_language_reversal": { "type": "string" },
+          "deleted_claim_loss": { "type": "string" },
+          "distinguishing_control": { "type": "string" },
+          "first_falsifiable_observation": { "type": "string" }
+        }
+      }
+    }
+  }
+}

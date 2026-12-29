@@ -1,0 +1,100 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CodexAuditorReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "phase",
+    "reasoning_effort",
+    "summary",
+    "checked_artifacts",
+    "p0_blockers",
+    "p1_suggestions"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["AUDIT_PASS", "AUDIT_REJECT"]
+    },
+    "phase": {
+      "type": "string",
+      "enum": ["precheck", "postcheck", "kill_check"]
+    },
+    "reasoning_effort": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "checked_artifacts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "p0_blockers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "category",
+          "description",
+          "evidence",
+          "fix_instruction"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "metric_error",
+              "data_leakage",
+              "unfair_baseline",
+              "missing_overhead",
+              "non_reproducible",
+              "spec_violation",
+              "logic_flaw"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "fix_instruction": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "p1_suggestions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "description",
+          "suggestion"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
