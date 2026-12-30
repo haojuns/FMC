@@ -54,7 +54,11 @@
               "cost_function_rewrite",
               "information_lower_bound",
               "contract_boundary_shift",
-              "zero_nn_substitution"
+              "zero_nn_substitution",
+              "daily_user_burden",
+              "missed_context_signal",
+              "intervention_timing",
+              "longitudinal_adaptation"
             ]
           },
           "target_track": {
@@ -63,7 +67,7 @@
           },
           "verifiability": {
             "type": "string",
-            "enum": ["gpu_proxy_ok", "needs_device", "needs_user_study"]
+            "enum": ["gpu_proxy_ok", "offline_trace_ok", "jetson_ok", "needs_device", "needs_user_study"]
           },
           "plain_language_reversal": { "type": "string" },
           "deleted_claim_loss": { "type": "string" },

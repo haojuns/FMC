@@ -46,9 +46,17 @@ DEFAULT_MAX_ROUNDS = {
     "postcheck": 2,
     "kill_check": 1,
 }
+PHASE_HARD_MAX_ROUNDS = {
+    "precheck": 2,
+    "postcheck": 2,
+    "kill_check": 1,
+}
 
 SNAPSHOT_IGNORE_DIRS = {"__pycache__", ".git", ".venv", "venv", "node_modules"}
-ESCAPE_RE = re.compile(r"(?:\.\./\.\.|/Users/[^/\s]+/Library/Mobile Documents)")
+ESCAPE_RE = re.compile(
+    r"(?:\.\./\.\.|/Users/[^/\s]+/(?!miniconda|anaconda|\.pyenv|\.local|\.cargo|\.venv)|"
+    r"/home/[^/\s]+/(?!miniconda|anaconda|\.pyenv|\.local|\.cargo|\.venv)|~/(?:Library|auto-research))"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -78,6 +86,7 @@ def resolve_codex_bin() -> str:
 
 
 def parse_usage_and_isolation(jsonl_text: str, snapshot_dir: Path) -> tuple[dict | None, list[str]]:
+    """Extract token usage and check ONLY executed command strings (not file-content stdout echoes) for escape attempts."""
     usage = None
     violations: list[str] = []
     snap_str = str(snapshot_dir)
@@ -91,15 +100,24 @@ def parse_usage_and_isolation(jsonl_text: str, snapshot_dir: Path) -> tuple[dict
             continue
         if evt.get("type") == "turn.completed" and isinstance(evt.get("usage"), dict):
             usage = evt["usage"]
-        raw = json.dumps(evt, ensure_ascii=False)
-        if ("command_execution" in raw or "cmd" in raw) and ESCAPE_RE.search(raw):
-            if snap_str not in raw:
-                violations.append(raw[:240])
+        item = evt.get("item") if isinstance(evt.get("item"), dict) else evt
+        cmd_candidates: list[str] = []
+        if item.get("type") == "command_execution":
+            for k in ("command", "cmd"):
+                val = item.get(k)
+                if isinstance(val, str) and val.strip():
+                    cmd_candidates.append(val)
+        elif isinstance(evt.get("cmd"), str):
+            cmd_candidates.append(evt["cmd"])
+        for cmd_str in cmd_candidates:
+            if ESCAPE_RE.search(cmd_str) and snap_str not in cmd_str:
+                violations.append(cmd_str[:240])
     return usage, violations[:10]
 
 
 def build_snapshot(workdir: Path, task_file: Path, whitelists: list[Path]) -> Path:
     snap_root = Path(tempfile.mkdtemp(prefix="codex_audit_snap_")).resolve()
+    workdir_resolved = workdir.resolve()
 
     def ignore_fn(src: str, names: list[str]) -> set[str]:
         ignored: set[str] = set()
@@ -107,11 +125,22 @@ def build_snapshot(workdir: Path, task_file: Path, whitelists: list[Path]) -> Pa
         for name in names:
             if name in SNAPSHOT_IGNORE_DIRS:
                 ignored.add(name)
-            elif src_p.name == ".bridge" and name.startswith(("auditor_", "worker_events", "call_ledger")):
+                continue
+            cand = src_p / name
+            # Never dereference or include symlinks escaping outside workdir
+            if cand.is_symlink():
+                try:
+                    cand.resolve().relative_to(workdir_resolved)
+                except ValueError:
+                    ignored.add(name)
+                    continue
+            if src_p.name == ".bridge" and name.startswith((
+                "auditor_", "worker_events", "worker_last_message", "worker_stderr", "call_ledger",
+            )):
                 ignored.add(name)
         return ignored
 
-    shutil.copytree(workdir, snap_root / "workspace", ignore=ignore_fn, dirs_exist_ok=True)
+    shutil.copytree(workdir, snap_root / "workspace", ignore=ignore_fn, symlinks=True, dirs_exist_ok=True)
     snap_ws = snap_root / "workspace"
 
     # Ensure task_file is present inside snapshot even if passed from outside workdir
@@ -286,10 +315,20 @@ def main() -> int:
         "--max-rounds",
         type=int,
         default=None,
-        help="Max audit rounds before returning exit 3 (TIEBREAK_REQUIRED). Defaults: precheck=1, postcheck=2, kill_check=1.",
+        help="Max audit rounds before returning exit 3 (TIEBREAK_REQUIRED). Hard caps: precheck=2, postcheck=2, kill_check=1.",
+    )
+    parser.add_argument(
+        "--after-tiebreak",
+        action="store_true",
+        help="Explicitly unlock a new audit cycle ONLY after Opus tiebreak arbitration.",
+    )
+    parser.add_argument(
+        "--execution-id",
+        default="",
+        help="Optional execution_id binding this audit report to a specific experiment execution.",
     )
     parser.add_argument("--criteria", help="Optional extra audit criteria appended to the prompt.")
-    parser.add_argument("--timeout", type=int, default=900, help="Command timeout in seconds (default: 900).")
+    parser.add_argument("--timeout", type=int, default=1200, help="Command timeout in seconds (default: 1200).")
     args = parser.parse_args()
     if args.effort is None:
         args.effort = DEFAULT_EFFORT_BY_PHASE.get(args.phase, DEFAULT_EFFORT)
@@ -328,8 +367,29 @@ def main() -> int:
     index = load_audit_index(index_path)
 
     prev_phase_info = index.get("phases", {}).get(args.phase, {})
-    round_num = int(prev_phase_info.get("latest_round", 0)) + 1
-    max_rounds = args.max_rounds if args.max_rounds is not None else DEFAULT_MAX_ROUNDS[args.phase]
+    prev_round = int(prev_phase_info.get("latest_round", 0))
+    hard_cap = PHASE_HARD_MAX_ROUNDS[args.phase]
+    requested_max = args.max_rounds if args.max_rounds is not None else DEFAULT_MAX_ROUNDS[args.phase]
+    max_rounds = max(requested_max, prev_round + 1) if args.after_tiebreak else min(requested_max, hard_cap)
+
+    # Pre-invocation tiebreak deadlock guard: refuse to silently loop past max_rounds without Opus tiebreak!
+    prev_same_cycle = (
+        prev_phase_info.get("spec_sha256") == spec_sha256
+        if args.phase != "precheck"
+        else True
+    )
+    if not args.after_tiebreak and prev_phase_info and prev_same_cycle:
+        if prev_phase_info.get("tiebreak_required") is True or (
+            prev_phase_info.get("verdict") != "AUDIT_PASS" and prev_round >= max_rounds
+        ):
+            sys.stderr.write(
+                f"BLOCKED_TIEBREAK_REQUIRED: phase `{args.phase}` already exhausted {prev_round}/{max_rounds} rounds "
+                f"(tiebreak_required={prev_phase_info.get('tiebreak_required')}). "
+                "Run `agy-gatekeeper --gate tiebreak` first, then pass `--after-tiebreak` if authorized.\n"
+            )
+            return 3
+
+    round_num = prev_round + 1
     prior_p0s = find_prior_open_p0s(bridge_dir, index, args.phase)
 
     report_path = bridge_dir / f"audit_report_{args.phase}_r{round_num}.json"
@@ -386,8 +446,8 @@ def main() -> int:
         "--skip-git-repo-check",
         "-m",
         args.model,
-        "-c",
-        f'model_reasoning_effort="{args.effort}"',
+        "--effort",
+        args.effort,
         "-c",
         'approval_policy="never"',
         "-c",
@@ -450,13 +510,13 @@ def main() -> int:
         verdict = "AUDIT_REJECT"
         consistency_fixed = True
     elif verdict == "AUDIT_REJECT" and p0_count == 0:
-        # NEVER launder an explicit AUDIT_REJECT into AUDIT_PASS (e.g. when sandbox/reader failed).
+        # NEVER launder an explicit AUDIT_REJECT into AUDIT_PASS; conform strictly to audit_report.schema.json!
         report.setdefault("p0_blockers", []).append({
             "id": "P0-AUDITOR-UNVERIFIED-REJECT",
-            "location": "auditor_snapshot",
-            "issue": "Auditor returned AUDIT_REJECT with empty p0_blockers (audit could not certify artifacts).",
+            "category": "non_reproducible",
+            "description": "Auditor returned AUDIT_REJECT with empty p0_blockers (audit could not certify artifacts).",
             "evidence": str(report.get("summary", ""))[:300],
-            "required_fix": "Resolve snapshot/read failure and re-run audit before trusting verdict.",
+            "fix_instruction": "Resolve snapshot/read failure and re-run audit before trusting verdict.",
         })
         p0_count = len(report["p0_blockers"])
         consistency_fixed = True
@@ -471,6 +531,8 @@ def main() -> int:
         "_binding": {
             "round": round_num,
             "max_rounds": max_rounds,
+            "effort": args.effort,
+            "execution_id": args.execution_id or None,
             "spec_sha256": spec_sha256,
             "artifact_hashes": artifact_hashes,
             "snapshot_isolated": True,
@@ -513,15 +575,19 @@ def main() -> int:
 
     index.setdefault("phases", {})[args.phase] = {
         "latest_round": round_num,
+        "max_rounds": max_rounds,
         "verdict": verdict,
         "p0_count": p0_count,
         "p1_count": p1_count,
         "effort": args.effort,
+        "execution_id": args.execution_id or None,
         "spec_sha256": spec_sha256,
         "artifact_hashes": artifact_hashes,
+        "isolation_violations": iso_violations,
         "report_file": str(report_path),
         "meta_file": str(meta_path),
         "tiebreak_required": tiebreak_required,
+        "after_tiebreak": bool(args.after_tiebreak),
         "timestamp_utc": ts_utc,
     }
     index.setdefault("history", []).append({

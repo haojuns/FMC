@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Ephemeral, read-only, flock-serialized, hash-bound Claude Code gatekeeper (default: claude-opus-5-6, effort: high).
+"""Ephemeral, read-only, flock-serialized, hash-bound Claude Code gatekeeper (FMC v2.0; default: claude-opus-5-6, effort: high).
 
-Supported gates (v2):
-  - stage1c_screen : True codebook_v3 two-question Deletion Test + MECH protection + verifiability filter
+Supported gates (FMC v2.0 — strict dual-track MobiCom vs. UbiComp, zero TMC fallback):
+  - stage1c_screen : Macro-First review + codebook_v3 two-question Deletion Test + MECH protection + dual-track evidence_mode
   - spec_fairness  : On-demand iso-budget fairness & deadly trivial-baseline check (for new protocols / disputes)
-  - r1_to_r2       : Mechanism 1 bar check, PIVOT vs. REVISE vs. PROCEED, and hard constraints for next round
-  - final_triage   : Final MobiCom / UbiComp / TMC / Discard tier verdict
+  - r1_to_r2       : Mechanism 1 bar check, PIVOT vs. REVISE vs. PROCEED vs. DISCARD, and hard constraints for next round
+  - final_triage   : Final MobiCom_Level / UbiComp_Level / Discard tier verdict (strict binary bar; no TMC)
   - tiebreak       : Deadlock arbitration after max audit rounds
 
 Environment overrides:
@@ -16,7 +16,6 @@ Environment overrides:
 Exit codes:
   0 = PROCEED
   2 = REVISE (fix in-place)
-  3 = DOWNGRADE_TMC
   4 = DISCARD
   5 = PIVOT (change hypothesis / mechanism)
   124 = TIMEOUT
@@ -43,7 +42,7 @@ DEFAULT_MODEL = "claude-opus-5-6"
 DEFAULT_EFFORT = "high"
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 LOCK_FILENAME = ".claude_cli.lock"
-DEFAULT_MAX_INPUT_CHARS = 55000
+DEFAULT_MAX_INPUT_CHARS = 120000
 READONLY_SYSTEM_PROMPT = (
     "You are a strictly read-only, ephemeral academic Research Gatekeeper for a Mobile + Agent systems lab. "
     "All tools and network access are disabled. Rely solely on the evidence provided in the user message, "
@@ -53,10 +52,21 @@ READONLY_SYSTEM_PROMPT = (
 DECISION_EXIT_CODES = {
     "PROCEED": 0,
     "REVISE": 2,
-    "DOWNGRADE_TMC": 3,
     "DISCARD": 4,
     "PIVOT": 5,
 }
+
+SUPPORTED_EVIDENCE_MODES = {"server_measured", "offline_trace", "jetson_measured"}
+SUPPORTED_VERIFIABILITY = {"gpu_proxy_ok", "offline_trace_ok", "jetson_ok"}
+
+DUAL_MECHANISM_FIVE_STANDARDS = (
+    "MANDATORY TWO-MODULE BAR (5 Non-Negotiable Dual-Mechanism Standards for MobiCom_Level / UbiComp_Level):\n"
+    "  1. Orthogonal Boundaries Forming a Closed Loop: Divide M1 & M2 by core system semantics (not mechanical pipeline slicing) so they cleanly span the end-to-end lifecycle without overlap.\n"
+    "  2. Natural Synergy (No 'Two Skins'): M2 must naturally reuse M1's intermediates/signals or directly solve a residual bottleneck exposed by M1.\n"
+    "  3. Independent Depth (No Padding / No Artificial Splitting): Each module and subsection must address its own non-trivial challenge; never split one simple step into two or bundle miscellaneous hacks.\n"
+    "  4. Independent Net Gain on the Core Primary End-to-End Metric: BOTH M1 and M2 must individually deliver real net gain on the core primary metric (surviving standalone ablation) — never let one strong module carry a weak module or excuse zero primary-metric gain with auxiliary metrics (power/memory).\n"
+    "  5. Unified Design Language & Adaptive Criteria: Reuse a coherent, adaptive principle/statistic across both modules rather than piling up independent hand-tuned thresholds.\n"
+)
 
 GATE_SCHEMA_MAP = {
     "stage1c_screen": "opus_stage1c_screen.schema.json",
@@ -288,19 +298,21 @@ def build_gatekeeper_prompt(
     verification_mode: str,
 ) -> str:
     verif_instruction = (
-        "5. SERVER-ONLY VERIFICATION MODE (`server_gpu_only`): Our lab currently runs all automated validation on "
-        "4/8-GPU Linux servers (NO physical phone or human user studies during automated screening/validation). "
-        "Honestly classify `verifiability` for each idea's FIRST falsifiable claim:\n"
-        "   - `gpu_proxy_ok`: Core bottleneck, equal-budget comparison, and task-level quality/memory/KV-bytes/GPU wall-clock "
-        "can be directly falsified on GPU servers.\n"
-        "   - `needs_device`: Primary falsifiable claim fundamentally depends on physical mobile hardware (e.g. hardware video codec motion vectors, "
-        "UFS QD=1 random-read physics, phone battery/thermal throttling).\n"
-        "   - `needs_user_study`: Primary falsifiable claim fundamentally depends on human-in-the-loop user effort or preference studies.\n"
-        "   If an idea is scientifically strong (`passes_deletion_test=true`, `heuristic_or_routine_flag=false`) BUT its `verifiability != gpu_proxy_ok`, "
-        "do NOT falsely kill it as a heuristic—mark its verdict `DEFER_NOT_SERVER_VERIFIABLE` so it is deferred cleanly out of the server-only pilot queue.\n"
-        if verification_mode == "server_gpu_only"
+        "5. DUAL-TRACK VERIFICATION BOUNDARY (Server GPU + Offline Real-World Traces + Jetson-as-Mobile; NO TMC fallback):\n"
+        "   Our lab validates on 4/8-GPU Linux servers, offline real-world human/app traces, and NVIDIA Jetson as our mobile-device testbed.\n"
+        "   CRITICAL FOR UBICOMP (Kollect-style rule): Do NOT kill or defer a strong UbiComp idea merely because a final published paper might later include a human user study! "
+        "During exploration & validation, first verify whether (i) the problem is real, (ii) it is useful on mobile/daily tasks, and (iii) the method is novel & measurable via offline real-world traces/datasets, server GPU, or Jetson.\n"
+        "   Classify BOTH `evidence_mode` and `verifiability` honestly for each idea's FIRST falsifiable claim:\n"
+        "   - `evidence_mode='server_measured'` (`verifiability='gpu_proxy_ok'`): Core bottleneck, equal-budget comparison, and task-level/system metrics can be measured directly on GPU servers.\n"
+        "   - `evidence_mode='offline_trace'` (`verifiability='offline_trace_ok'`): Human-centric UbiComp daily burden, interaction reduction, or data collection can be falsified honestly on real recorded human/mobile traces or executable environments.\n"
+        "   - `evidence_mode='jetson_measured'` (`verifiability='jetson_ok'`): Mobile latency/memory/edge behavior can be measured on Jetson (treated as our mobile hardware platform).\n"
+        "   - `evidence_mode='unsupported'` (`verifiability='needs_device'` or `'needs_user_study'`): EVEN THE FIRST falsifiable claim is strictly impossible without smartphone-exclusive hardware (e.g., proprietary phone modem/codec) or live human subjective ratings (trust/annoyance).\n"
+        "   Only mark `DEFER_NOT_SERVER_VERIFIABLE` when `evidence_mode == 'unsupported'` (and the idea is otherwise scientifically strong).\n"
+        "   STRICT BINARY TRACK BAR: `recommended_track` MUST be `MobiCom`, `UbiComp`, or `Discard` (NO TMC fallback!). "
+        "Do NOT tag a pure kernel/KV-throughput system idea as `UbiComp`; tag `UbiComp` ONLY when the primary value directly serves human daily interaction/burden/data collection.\n"
+        if verification_mode in ("server_gpu_only", "server_and_jetson")
         else "5. CALIBRATION / ALL-ENVIRONMENTS MODE (`all`): Judge purely on scientific innovation quality & Deletion Test. "
-        "Still label `verifiability` honestly (`gpu_proxy_ok | needs_device | needs_user_study`), but do NOT defer good ideas just because they need a device or user study.\n"
+        "Still label `evidence_mode` and `verifiability` honestly, but do NOT defer good ideas based on hardware/study constraints.\n"
     )
 
     gate_rules = {
@@ -348,29 +360,31 @@ def build_gatekeeper_prompt(
         ),
         "r1_to_r2": (
             "GATE: ROUND 1 -> ROUND 2 MACRO-FIRST PAPER QUALITY + MECHANISM BAR & COUPLING APPROVAL (`r1_to_r2`).\n"
+            "STRICT BINARY TOP-VENUE BAR: Only `MobiCom` or `UbiComp` (NO TMC fallback — if below top-venue bar, `PIVOT` or `DISCARD`).\n"
             "ANTI-AUTO-RESEARCH-ILLUSION RULE: Do NOT dive straight into technical details or clean ablation numbers! "
             "First evaluate `macro_paper_quality_check` ruthlessly from a senior UbiComp/MobiCom PC perspective:\n"
             "  1. `problem_meaningful_important_practical`: Is the problem genuinely meaningful, important, and practical?\n"
             "  2. `minimal_effective_design`: Is the design minimal & effective (not over-engineered, 1-to-1 aligned with the stated challenge, specific to the target mobile/agent application, and NOT replaceable by a simpler, more intuitive alternative)? List any unnecessary complexity in `over_engineering_flags` and name the strongest `simpler_intuitive_alternative`.\n"
             "  3. `related_work_simple_adaptation_ruled_out`: Do the evidence and argument convincingly prove that closely related work CANNOT be simply adapted to solve the target problem?\n"
-            "If ANY of these 3 macro gates is false, you MUST NOT output `PROCEED` — even if technical details and audit logs look spotless!\n"
-            "Then decide whether audited Round 1 evidence justifies investing GPU hours into Round 2 coupled M1<->M2 design:\n"
-            "- `PROCEED` (exit 0): All 3 macro gates pass AND at least one audited, non-killed route beats equal-budget baselines cleanly on task-level metrics -> approve M1 Anchor + minimal-effective M2 coupling (ONLY if forced by measured residual bottleneck).\n"
+            "  4. `track_metric_fit`: Does the primary metric genuinely match the claimed track (`MobiCom`: measured system efficiency; `UbiComp`: measurable human/daily burden or data-collection utility, NOT raw kernel speedup dressed up as UbiComp)?\n"
+            "If ANY of these 4 macro gates is false, you MUST NOT output `PROCEED` — even if technical details and audit logs look spotless!\n"
+            + DUAL_MECHANISM_FIVE_STANDARDS
+            + "Then decide whether audited Round 1 evidence justifies investing GPU hours into Round 2 coupled M1<->M2 design:\n"
+            "- `PROCEED` (exit 0): All 4 macro gates pass AND `passes_method_bar=true` AND at least one audited, non-killed route beats equal-budget baselines cleanly on task-level metrics -> approve M1 Anchor + synergistic M2 coupling satisfying all 5 Dual-Mechanism Standards.\n"
             "- `REVISE` (exit 2): Problem is real, fix concrete implementation/measurement bugs, strip over-engineering, or test missing simple-adaptation baseline in-place.\n"
             "- `PIVOT` (exit 5): Current hypothesis or problem framing failed cleanly -> keep domain only if a fundamentally different orthogonal mechanism is warranted, otherwise `DISCARD`.\n"
-            "- `DOWNGRADE_TMC` (exit 3) or `DISCARD` (exit 4).\n"
+            "- `DISCARD` (exit 4): Below MobiCom/UbiComp bar (NO TMC fallback).\n"
             "MANDATORY: Populate `hard_constraints_for_next_round` and `required_kill_thresholds` concretely (including exact equal-budget axes and prohibitions against reusing seen test traces) so Carbon `failure_replan` / `coupling_design` MUST obey them."
         ),
         "final_triage": (
-            "GATE: FINAL VENUE TIER TRIAGE (`final_triage`) — MACRO-FIRST REVIEW PROTOCOL.\n"
+            "GATE: FINAL VENUE TIER TRIAGE (`final_triage`) — STRICT BINARY TOP-VENUE BAR (MobiCom / UbiComp / Discard; NO TMC).\n"
             "ANTI-AUTO-RESEARCH-ILLUSION RULE: Evaluate `macro_paper_quality_check` FIRST before weighing technical details or ablation tables. "
-            "A technically spotless auto-research system that fails (1) `problem_meaningful_important_practical`, (2) `minimal_effective_design` (over-engineered, challenge-misaligned, non-application-specific, or beaten by `simpler_intuitive_alternative`), or (3) `related_work_simple_adaptation_ruled_out` MUST NOT be promoted as top-venue `PROCEED`!\n"
-            "Apply the 5-paper lab benchmark rubric strictly (AdaShadow / TaskIT / Kollect / RunFerence / Agent-X):\n"
-            "- `UbiComp_Level`: passes all 3 macro gates + primary metric serves human UX / human-in-the-loop effort + minimal-effective coupled dual-mechanism + beats strong, trivial, and simple-adaptation baselines.\n"
-            "- `MobiCom_Level`: passes all 3 macro gates + primary metric serves mobile/agent system efficiency with MEASURED (not analytic-only) metrics + minimal-effective coupled dual-mechanism + beats strong, trivial, and simple-adaptation baselines.\n"
-            "- `TMC_Level`: solid reproducible minimal-effective gain but lower novelty/scarcity.\n"
-            "- `Discard`: contrived/unimportant problem, over-engineered with simpler alternative, closely related work can be simply adapted, overhead cancels gain, or beaten by simple heuristic.\n"
-            "END-TO-END PRIMARY-METRIC CONVERGENCE RULE: At final convergence, EVERY independent module MUST deliver real net gain on the core primary end-to-end metric (e.g., real end-to-end latency); do NOT accept auxiliary metrics (e.g., power or memory alone) as an excuse to keep a module that fails to improve the primary metric (demote or strip it in `over_engineering_flags` / `demote_to_implementation`).\n"
+            "A technically spotless auto-research system that fails ANY of (1) `problem_meaningful_important_practical`, (2) `minimal_effective_design`, (3) `related_work_simple_adaptation_ruled_out`, (4) `track_metric_fit`, or (5) `academic_bar_check.passes_method_bar` MUST be `DISCARD` (NEVER `PROCEED`)!\n"
+            + DUAL_MECHANISM_FIVE_STANDARDS
+            + "Apply the 5-paper lab benchmark rubric strictly (AdaShadow / TaskIT / Kollect / RunFerence / Agent-X):\n"
+            "- `UbiComp_Level` (`recommended_track='UbiComp'`, `decision='PROCEED'`): passes all 4 macro gates + primary metric serves human/daily interaction or data-collection value + two mechanisms satisfying all 5 Dual-Mechanism Standards + beats strong, trivial, and simple-adaptation baselines.\n"
+            "- `MobiCom_Level` (`recommended_track='MobiCom'`, `decision='PROCEED'`): passes all 4 macro gates + primary metric serves mobile/agent system efficiency with MEASURED (not analytic-only) metrics + two mechanisms satisfying all 5 Dual-Mechanism Standards + beats strong, trivial, and simple-adaptation baselines.\n"
+            "- `Discard` (`recommended_track='Discard'`, `decision='DISCARD'`): ANYTHING below `MobiCom_Level` / `UbiComp_Level` (contrived problem, weak module riding strong module, over-engineered with simpler alternative, closely related work can be simply adapted, overhead cancels gain, or beaten by simple heuristic). NO TMC fallback.\n"
             "Explicitly separate Method vs. Implementation in `demote_to_implementation` and list unnecessary modules in `over_engineering_flags`."
         ),
         "tiebreak": (
@@ -411,6 +425,15 @@ def enforce_consistency(verdict: dict, gate: str, verification_mode: str) -> tup
             heur = item.get("heuristic_or_routine_flag") is True
             eng = item.get("codebook_v3_engine")
             verif = item.get("verifiability")
+            ev_mode = item.get("evidence_mode")
+            if not ev_mode:
+                ev_map = {
+                    "gpu_proxy_ok": "server_measured",
+                    "offline_trace_ok": "offline_trace",
+                    "jetson_ok": "jetson_measured",
+                }
+                ev_mode = ev_map.get(verif, "unsupported")
+                item["evidence_mode"] = ev_mode
             design_ok = item.get("mobile_design_space_ok", True) is True
             scope_fit = item.get("phd_scope_fit", "adjacent_agent_systems")
             prob_ok = item.get("problem_significance_ok", True) is True
@@ -418,39 +441,45 @@ def enforce_consistency(verdict: dict, gate: str, verification_mode: str) -> tup
             adapt_ok = item.get("simple_adaptation_rebuttal_ok", True) is True
             adapt_baseline = str(item.get("simple_adaptation_baseline", "")).strip()
 
-            # Enforce deletion-test / heuristic consistency
+            # Zero TMC fallback: legacy TMC_only is rejected outright
+            if item.get("recommended_track") == "TMC_only":
+                item["recommended_track"] = "Discard"
+                item["verdict"] = "KILL_CROWDED_OR_WEAK"
+                v = "KILL_CROWDED_OR_WEAK"
+                fixed = True
+
+            # Pass 1: Heuristic / Deletion-Test / Macro-First / Scope hard kills
             if heur or not passes or eng == "NONE_HEURISTIC_DISGUISE":
                 if v not in ("KILL_HEURISTIC_OR_JARGON", "KILL_CROWDED_OR_WEAK"):
                     item["verdict"] = "KILL_HEURISTIC_OR_JARGON"
                     item["recommended_track"] = "Discard"
                     v = "KILL_HEURISTIC_OR_JARGON"
                     fixed = True
-            # Enforce Macro-First gates (problem significance + minimal effective design) & PhD scope / design space
             elif not prob_ok or not min_design_ok or not design_ok or scope_fit == "out_of_scope":
                 if v not in ("KILL_HEURISTIC_OR_JARGON", "KILL_CROWDED_OR_WEAK"):
                     item["verdict"] = "KILL_CROWDED_OR_WEAK"
                     item["recommended_track"] = "Discard"
                     v = "KILL_CROWDED_OR_WEAK"
                     fixed = True
-            # If simple-adaptation rebuttal is unconvincing on paper, forbid full promotion:
-            # allow ONLY KEEP_QUICK_FALSIFY_30M when a concrete simple_adaptation_baseline is named to test empirically.
-            elif not adapt_ok and v in ("KEEP_TOP_CANDIDATE", "KEEP_WILDCARD_TEST_FIRST"):
+
+            # Pass 2 (independent, NOT elif!): Simple-adaptation rebuttal check
+            if v in KEEP_VERDICTS and not adapt_ok:
                 if adapt_baseline:
-                    item["verdict"] = "KEEP_QUICK_FALSIFY_30M"
-                    v = "KEEP_QUICK_FALSIFY_30M"
+                    if v != "KEEP_QUICK_FALSIFY_30M":
+                        item["verdict"] = "KEEP_QUICK_FALSIFY_30M"
+                        v = "KEEP_QUICK_FALSIFY_30M"
+                        fixed = True
                 else:
                     item["verdict"] = "KILL_CROWDED_OR_WEAK"
                     item["recommended_track"] = "Discard"
                     v = "KILL_CROWDED_OR_WEAK"
-                fixed = True
-            elif not adapt_ok and v == "KEEP_QUICK_FALSIFY_30M" and not adapt_baseline:
-                item["verdict"] = "KILL_CROWDED_OR_WEAK"
-                item["recommended_track"] = "Discard"
-                v = "KILL_CROWDED_OR_WEAK"
-                fixed = True
-            # Enforce server-only verifiability deferral (do NOT misclassify as heuristic kill!)
-            elif verification_mode == "server_gpu_only" and verif != "gpu_proxy_ok":
-                if v in KEEP_VERDICTS:
+                    fixed = True
+
+            # Pass 3 (independent, NOT elif!): Verification feasibility deferral
+            # Fixes elif conflict where simple_adaptation_rebuttal_ok=False + unsupported evidence bypassed deferral!
+            if verification_mode in ("server_gpu_only", "server_and_jetson") and v in KEEP_VERDICTS:
+                supported = (ev_mode in SUPPORTED_EVIDENCE_MODES) and (verif in SUPPORTED_VERIFIABILITY)
+                if not supported:
                     item["verdict"] = "DEFER_NOT_SERVER_VERIFIABLE"
                     v = "DEFER_NOT_SERVER_VERIFIABLE"
                     fixed = True
@@ -490,22 +519,52 @@ def enforce_consistency(verdict: dict, gate: str, verification_mode: str) -> tup
             fixed = True
         return verdict, fixed
 
-    # r1_to_r2 / final_triage / tiebreak
-    # Macro-First mechanical guard: failing any of the 3 macro paper-quality gates blocks PROCEED
-    # even when technical details / ablations look spotless.
+    # r1_to_r2 / final_triage / tiebreak (FMC v2.0: strict binary bar, zero TMC fallback)
+    # 1. Strip any legacy TMC verdict/track/tier outright -> DISCARD
+    if (
+        verdict.get("decision") == "DOWNGRADE_TMC"
+        or verdict.get("target_tier") == "TMC_Level"
+        or str(verdict.get("recommended_track", "")).startswith("TMC_")
+    ):
+        verdict["decision"] = "DISCARD"
+        verdict["recommended_track"] = "Discard"
+        verdict["target_tier"] = "Discard"
+        fixed = True
+
+    # 2. Macro-First + Method Bar + Track/Tier consistency hard invariants
     macro = verdict.get("macro_paper_quality_check")
-    if isinstance(macro, dict) and gate in ("r1_to_r2", "final_triage"):
-        m_prob = macro.get("problem_meaningful_important_practical", True) is True
-        m_min = macro.get("minimal_effective_design", True) is True
-        m_adapt = macro.get("related_work_simple_adaptation_ruled_out", True) is True
-        if not (m_prob and m_min and m_adapt):
+    bar = verdict.get("academic_bar_check")
+    if gate in ("r1_to_r2", "final_triage"):
+        m_prob = macro.get("problem_meaningful_important_practical", True) is True if isinstance(macro, dict) else True
+        m_min = macro.get("minimal_effective_design", True) is True if isinstance(macro, dict) else True
+        m_adapt = macro.get("related_work_simple_adaptation_ruled_out", True) is True if isinstance(macro, dict) else True
+        m_track = macro.get("track_metric_fit", True) is True if isinstance(macro, dict) else True
+        macro_ok = m_prob and m_min and m_adapt and m_track
+        method_bar_ok = bar.get("passes_method_bar", True) is True if isinstance(bar, dict) else True
+
+        if not macro_ok:
             if verdict.get("decision") == "PROCEED":
-                verdict["decision"] = "DISCARD" if (not m_prob and gate == "final_triage") else ("PIVOT" if not m_prob else "REVISE")
+                verdict["decision"] = "DISCARD" if gate == "final_triage" else ("PIVOT" if not m_prob else "REVISE")
                 fixed = True
-            bar = verdict.get("academic_bar_check")
             if isinstance(bar, dict) and bar.get("passes_method_bar") is True:
                 bar["passes_method_bar"] = False
+                method_bar_ok = False
                 fixed = True
+
+        # Enforce PROCEED -> passes_method_bar == True and track <-> tier alignment
+        if verdict.get("decision") == "PROCEED":
+            track_val = verdict.get("recommended_track")
+            tier_val = verdict.get("target_tier")
+            expected_tier = {"MobiCom": "MobiCom_Level", "UbiComp": "UbiComp_Level"}.get(track_val)
+            track_tier_ok = (expected_tier is not None) and (tier_val == expected_tier)
+            if not method_bar_ok or not track_tier_ok:
+                verdict["decision"] = "DISCARD" if gate == "final_triage" else "REVISE"
+                fixed = True
+
+        # Final triage allows ONLY PROCEED or DISCARD (no soft middle states)
+        if gate == "final_triage" and verdict.get("decision") not in ("PROCEED", "DISCARD"):
+            verdict["decision"] = "DISCARD"
+            fixed = True
 
     decision = verdict.get("decision")
     if decision == "DISCARD":
@@ -515,9 +574,6 @@ def enforce_consistency(verdict: dict, gate: str, verification_mode: str) -> tup
         if verdict.get("target_tier") != "Discard":
             verdict["target_tier"] = "Discard"
             fixed = True
-    elif decision == "DOWNGRADE_TMC" and verdict.get("target_tier") != "TMC_Level":
-        verdict["target_tier"] = "TMC_Level"
-        fixed = True
     return verdict, fixed
 
 
@@ -695,9 +751,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--verification-mode",
-        default="server_gpu_only",
-        choices=["server_gpu_only", "all"],
-        help="(stage1c_screen) Defer needs_device/needs_user_study ideas in server_gpu_only mode (default), or judge all in calibration mode.",
+        default="server_and_jetson",
+        choices=["server_and_jetson", "server_gpu_only", "all"],
+        help="(stage1c_screen) Defer only unsupported first-claim ideas in server_and_jetson/server_gpu_only mode (default), or judge all in calibration mode.",
     )
     parser.add_argument("--extra-focus", help="Optional specific question for Claude Opus at this gate.")
     parser.add_argument(
@@ -717,7 +773,7 @@ def main() -> int:
         default=DEFAULT_MAX_INPUT_CHARS,
         help=f"Hard input size cap (default: {DEFAULT_MAX_INPUT_CHARS} chars).",
     )
-    parser.add_argument("--timeout", type=int, default=600, help="Command timeout in seconds (default: 600).")
+    parser.add_argument("--timeout", type=int, default=900, help="Command timeout in seconds (default: 900).")
     args = parser.parse_args()
 
     model, effort = resolve_model_and_effort(args.model, args.effort)
@@ -727,16 +783,27 @@ def main() -> int:
     bridge_dir = workdir / ".bridge"
     bridge_dir.mkdir(parents=True, exist_ok=True)
 
+    def _input_hash_key(p: Path) -> str:
+        try:
+            rel = str(p.relative_to(workdir))
+        except ValueError:
+            rel = f"{p.parent.name}/{p.name}"
+        if rel not in inputs_sha256:
+            return rel
+        return str(p)
+
     inputs_sha256: dict[str, str] = {}
     cp_path = resolve_input_path(args.checkpoint, workdir)
-    inputs_sha256[cp_path.name] = sha256_file(cp_path)
+    cp_key = _input_hash_key(cp_path)
+    inputs_sha256[cp_key] = sha256_file(cp_path)
     cp_text = cp_path.read_text(encoding="utf-8").strip()
 
     artifact_blocks: list[tuple[str, str]] = []
     for raw_art in args.artifact:
         ap = resolve_input_path(raw_art, workdir)
-        inputs_sha256[ap.name] = sha256_file(ap)
-        artifact_blocks.append((ap.name, ap.read_text(encoding="utf-8").strip()))
+        ak = _input_hash_key(ap)
+        inputs_sha256[ak] = sha256_file(ap)
+        artifact_blocks.append((ak, ap.read_text(encoding="utf-8").strip()))
 
     prompt = build_gatekeeper_prompt(
         gate=args.gate,

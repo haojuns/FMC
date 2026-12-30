@@ -1,18 +1,19 @@
-# Mobile Constraint Proxy Profiles (Server-Only Verification Mode, v2)
+# Mobile Constraint Proxy Profiles (Server + Jetson-as-Mobile Verification Mode, FMC v2.0)
 #
 # IMPORTANT VERIFICATION POLICY:
-#   Automated verification currently runs EXCLUSIVELY on 4-GPU / 8-GPU Linux servers
-#   (`cityu` / `cityu_2`), NOT on physical smartphones.
+#   Automated verification runs on school GPU servers (`cityu` / `cityu_2`) and
+#   NVIDIA Jetson (`edge_device_scope: jetson_as_mobile`, treated as our mobile device testbed).
+#   For UbiComp ideas, exploration validates problem validity, mobile utility, and novelty on
+#   GPU servers / offline real-world traces / Jetson first (human user study is late-stage polish).
 #   Therefore:
-#     1. Primary evidence MUST use MEASURED server metrics (`latency_source: "measured_gpu"`):
-#        measured wall-clock latency (ms), measured peak GPU/KV memory (GiB), measured KV bytes
-#        read/written, measured tokens/FLOPs/tool turns, and real executable task success rate.
+#     1. Primary evidence MUST use MEASURED server/Jetson/offline-trace metrics (`measured_gpu`,
+#        `measured_jetson`, `measured_real_device`, or `offline_trace_measured` for UbiComp).
 #     2. Analytic mobile projections (`analytic_proxy`) are REFERENCE-ONLY secondary numbers and
-#        MUST NEVER replace measured GPU metrics or serve as the sole MobiCom latency proof.
+#        MUST NEVER replace measured GPU/Jetson metrics for MobiCom non-pilot routes.
 #     3. NEVER divide random page-fault bytes by sequential UFS bandwidth (`bytes / seq_gb_s`)!
 #        Random small-block reads (4KB-64KB, QD=1) are 10x-40x slower than sequential reads.
 
-verification_mode: "server_gpu_only"
+verification_mode: "server_and_jetson"
 profile_origin: "published_spec_conservative_reference"
 
 profiles:

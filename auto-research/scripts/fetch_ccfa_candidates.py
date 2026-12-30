@@ -40,6 +40,12 @@ CCF_A_VENUES = [
     "SIGIR",
     "WWW",
     "ACM MM",
+    "MobiCom",
+    "MobiSys",
+    "SenSys",
+    "UbiComp",
+    "IMWUT",
+    "CHI",
 ]
 
 GITHUB_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
@@ -48,16 +54,19 @@ VENUE_PATTERNS = {
 }
 VENUE_PATTERNS["ACM MM"] = re.compile(r"\b(ACM\s*MM|ACM\s+Multimedia)\b", re.IGNORECASE)
 VENUE_PATTERNS["WWW"] = re.compile(r"\b(WWW|TheWebConf|Web\s+Conference)\b", re.IGNORECASE)
+VENUE_PATTERNS["IMWUT"] = re.compile(r"\b(?:PACM\s+)?IMWUT\b", re.IGNORECASE)
 
 REJECT_COMMENT_RE = re.compile(
-    r"\b(under\s+review|submit(?:ted)?\s+to|submission\s+to|workshop|findings\b|"
+    r"\b(not\s+accepted|rejected|withdrawn|desk\s+reject(?:ed)?|"
+    r"under\s+review|submit(?:ted)?\s+to|submission\s+to|workshop|findings\b|"
     r"preprint|extended\s+abstract|demo\b|competition|challenge|tech(?:nical)?\s+report)\b",
     re.IGNORECASE,
 )
 ACCEPT_SIGNAL_RE = re.compile(
     r"\b(accepted|to\s+appear|published\s+(?:at|in)|camera[- ]ready|main\s+conference|"
     r"proceedings|oral|spotlight|poster)\b|"
-    r"\b(?:NeurIPS|ICML|ICLR|AAAI|ACL|CVPR|ICCV|KDD|SIGIR|WWW|TheWebConf|ACM\s*MM|ACM\s+Multimedia)\s*['’]?(?:20)?2[4-9]\b",
+    r"\b(?:NeurIPS|ICML|ICLR|AAAI|ACL|CVPR|ICCV|KDD|SIGIR|WWW|TheWebConf|ACM\s*MM|ACM\s+Multimedia|"
+    r"MobiCom|MobiSys|SenSys|UbiComp|IMWUT|CHI)\s*['’]?(?:20)?2[4-9]\b",
     re.IGNORECASE,
 )
 MEDICAL_FALSE_POS_RE = re.compile(
@@ -319,8 +328,8 @@ def emit_source_briefs(items: list[dict], brief_root: Path) -> list[str]:
         slug = re.sub(r"[^A-Za-z0-9]+", "_", p["title"]).strip("_")[:36]
         pdir = brief_root / f"P{idx}_{slug}"
         pdir.mkdir(parents=True, exist_ok=True)
-        repo = p["github_repos"][0] if p["github_repos"] else "None"
         gh_verif = p.get("github_verification", {})
+        repo = gh_verif.get("canonical_url") or (p["github_repos"][0] if p["github_repos"] else "None")
         gh_files = gh_verif.get("files", [])
         gh_stars = gh_verif.get("stars", "unverified")
         venues = ", ".join(p.get("accepted_ccf_a_venues", [])) or "Unknown"
@@ -366,7 +375,7 @@ def render_markdown(
     for idx, p in enumerate(items, 1):
         venues = ", ".join(p["accepted_ccf_a_venues"]) or "Unverified"
         stars = p.get("github_verification", {}).get("stars", "—")
-        repo = p["github_repos"][0] if p["github_repos"] else "—"
+        repo = p.get("github_verification", {}).get("canonical_url") or (p["github_repos"][0] if p["github_repos"] else "—")
         title = p["title"].replace("|", "/")
         comment = p["comment"].replace("|", "/")[:70]
         lines.append(f"| {idx} | {p['published']} | {stars} | {venues} | {comment} | {title} | {repo} | {p['url']} |")
@@ -379,6 +388,12 @@ def main() -> int:
         description="Fetch strictly accepted Route A CCF-A open-source papers via arXiv API (zero LLM cost)."
     )
     parser.add_argument(
+        "--track",
+        choices=["MobiCom", "UbiComp"],
+        default="MobiCom",
+        help="Target track: MobiCom defaults to --min-stars 20; UbiComp defaults to --min-stars 0 (allows trace/dataset papers).",
+    )
+    parser.add_argument(
         "--topic",
         default='("LLM agent" OR "GUI agent" OR "agent memory" OR "tool use" OR "KV cache" OR "speculative decoding" OR "context compression")',
         help="arXiv topic expression.",
@@ -386,14 +401,14 @@ def main() -> int:
     parser.add_argument(
         "--venue-filter",
         default="",
-        help="Optional specific venue name to include in query (e.g., ICLR, NeurIPS, ICML, CVPR, ACL).",
+        help="Optional specific venue name to include in query (e.g., ICLR, NeurIPS, ICML, MobiCom, UbiComp, CHI).",
     )
     parser.add_argument("--max-results", type=int, default=60, help="Raw records to fetch (default: 60).")
     parser.add_argument("--only-open-source", action="store_true", help="Require a github.com URL.")
     parser.add_argument(
         "--only-ccf-a",
         action="store_true",
-        help="Require explicit acceptance at one of the 11 CCF-A venues (rejects under review / submitted / workshop).",
+        help="Require explicit acceptance at one of the CCF-A AI/Mobile/UbiComp venues (rejects under review / submitted / workshop / not accepted).",
     )
     parser.add_argument(
         "--verify-github",
@@ -403,8 +418,8 @@ def main() -> int:
     parser.add_argument(
         "--min-stars",
         type=int,
-        default=20,
-        help="Minimum GitHub stars required when --verify-github is enabled (default: 20).",
+        default=None,
+        help="Minimum GitHub stars required when --verify-github is enabled (default: 20 for MobiCom, 0 for UbiComp).",
     )
     parser.add_argument("--allow-medical", action="store_true", help="Do not filter out clinical/medical-imaging hits.")
     parser.add_argument(
@@ -416,7 +431,7 @@ def main() -> int:
         "--exclude-scope",
         choices=["all", "gpu_only"],
         default="all",
-        help="Exclude 'all' rows in ledger (Stage 2+ and Stage 1C screened) or 'gpu_only' (Stage 2+ GPU verified only).",
+        help="Exclude 'all' rows in ledger (Stage 2+ and Stage 1C screened) or 'gpu_only' (Stage 2+ initialized/verified only).",
     )
     parser.add_argument(
         "--no-exclude-ledger",
@@ -428,6 +443,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=30, help="HTTP timeout seconds.")
     parser.add_argument("--dry-run", action="store_true", help="Print query and exit without network call.")
     args = parser.parse_args()
+    if args.min_stars is None:
+        args.min_stars = 0 if args.track == "UbiComp" else 20
 
     ledger_path = Path(args.exclude_ledger).expanduser().resolve() if not args.no_exclude_ledger and args.exclude_ledger else None
     verified_ledger = load_verified_ledger(ledger_path, scope=args.exclude_scope) if ledger_path else {"row_count": 0, "exists": False}
@@ -440,6 +457,8 @@ def main() -> int:
     if args.dry_run:
         print(json.dumps({
             "dry_run": True,
+            "track": args.track,
+            "min_stars": args.min_stars,
             "query": query,
             "ccf_a_venues": CCF_A_VENUES,
             "only_open_source": args.only_open_source,

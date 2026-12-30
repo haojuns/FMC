@@ -165,7 +165,8 @@ def register_verified_paper(ledger_path: Path, idea_id: str, meta: dict) -> dict
             aid_c = f"`{target_aid}`"
         if (gh_c.strip("` ") in {"", "TBD", "—"}) and meta.get("github") not in {"", "—"}:
             gh_c = f"`{meta['github']}`"
-        stage_c = "`stage2_gpu_verified`"
+        if "stage2_gpu_verified" not in stage_c.lower():
+            stage_c = "`stage2_initialized`"
         run_tag = f"`{idea_id}`"
         if "stage1c" in matched_cells[4].lower() or runs_c.strip("` ").startswith(("batch_", "trial_")):
             runs_c = run_tag
@@ -185,7 +186,7 @@ def register_verified_paper(ledger_path: Path, idea_id: str, meta: dict) -> dict
         gh_cell = f"`{meta['github']}`" if meta.get("github") not in {"", "—"} else "—"
         new_line = (
             f"| {meta['title']} | {meta['venue']} | {aid_cell} | {gh_cell} | "
-            f"`stage2_gpu_verified` | `{idea_id}` | Stage 2 initialized ({date.today().isoformat()}) |"
+            f"`stage2_initialized` | `{idea_id}` | Stage 2 initialized ({date.today().isoformat()}) |"
         )
         _insert_into_sec1(new_line)
         action = "added"
@@ -244,13 +245,15 @@ def build_state_md(
     stage1c_cand: dict | None,
 ) -> str:
     verif = (stage1c_cand or {}).get("verifiability", "gpu_proxy_ok")
+    ev_mode = (stage1c_cand or {}).get("evidence_mode", "server_measured")
     engine = (stage1c_cand or {}).get("codebook_v3_engine", "TBD")
     deadliest = (stage1c_cand or {}).get("deadliest_trivial_baseline", "TBD")
     simple_adapt = (stage1c_cand or {}).get("simple_adaptation_baseline", "TBD")
     first_obs = (stage1c_cand or {}).get("first_falsifiable_observation", "TBD")
+    supported_verif = {"gpu_proxy_ok", "offline_trace_ok", "jetson_ok"}
     cur_stage = (
-        "PENDING_DEVICE_OR_USER (deferred out of server GPU queue)"
-        if verif != "gpu_proxy_ok"
+        "PENDING_DEVICE_OR_USER (deferred out of server+Jetson queue)"
+        if verif not in supported_verif or ev_mode == "unsupported"
         else "Stage 2 - Pilot 3-in-1 Falsification Gate"
     )
     route_rows = "\n".join(
@@ -260,11 +263,13 @@ def build_state_md(
     return f"""# Idea Run State Board: `{idea_id}`
 
 - **Title**: {title}
+- **Schema Version**: `v2.0`
 - **Created**: {date.today().isoformat()}
 - **Target Track**: `{track}` (`UbiComp` | `MobiCom`)
 - **`codebook_v3` Engine**: `{engine}`
-- **Verifiability**: `{verif}` (`gpu_proxy_ok` | `needs_device` | `needs_user_study`)
-- **Mobile Proxy Profile**: `{profile}` (server GPU validation mode)
+- **Verifiability**: `{verif}` (`gpu_proxy_ok` | `offline_trace_ok` | `jetson_ok` | `needs_device` | `needs_user_study`)
+- **Evidence Mode**: `{ev_mode}` (`server_measured` | `offline_trace` | `jetson_measured` | `unsupported`)
+- **Mobile Proxy Profile**: `{profile}` (server GPU + Jetson-as-mobile validation mode)
 - **CCF-A Source Paper**: {source_paper or "TBD"}
 - **Deadliest Trivial Baseline (from Stage 1C)**: {deadliest}
 - **Simple-Adaptation Baseline (from Stage 1C)**: {simple_adapt}
@@ -278,8 +283,8 @@ def build_state_md(
 - [ ] Stage 2: Pilot 3-in-1 Gate (Baseline Hygiene -> `bottleneck_exists` on untruncated load + Equal-Budget Deadliest Trivial Baseline)
 - [ ] Stage 3: Round 1 Orthogonal Multi-Route Race (Snapshot-Isolated Audit + One-Shot Held-Out Split)
 - [ ] Gate `r1_to_r2`: `advance_stage.py run-gatekeeper` (Claude Opus 5.6 High)
-- [ ] Stage 4: Round 2–3 Coupled Dual-Mechanism Convergence & Strong Baseline Stress Test (`max` audit)
-- [ ] Gate `final_triage`: Claude Opus 5.6 High Final Tier Verdict (`UbiComp` / `MobiCom` / `TMC` / `Discard`)
+- [ ] Stage 4: Round 2–3 Coupled Dual-Mechanism Convergence (5 Module Standards) & Strong Baseline Stress Test (`max` audit)
+- [ ] Gate `final_triage`: Claude Opus 5.6 High Final Tier Verdict (`UbiComp` / `MobiCom` / `Discard`)
 - [ ] Stage 5: Executive Brief (`final/EXECUTIVE_BRIEF.md`) Delivered to User
 
 ## Route Tracker
@@ -291,7 +296,7 @@ def build_state_md(
 | `round3/final_eval` | pending | — | — | Full ablation + strong baselines + `max` audit |
 
 ## Decision Log
-- `{date.today().isoformat()}`: Run initialized by `init_idea_run.py` (v2).
+- `{date.today().isoformat()}`: Run initialized by `init_idea_run.py` (FMC v2.0).
 """
 
 
@@ -339,8 +344,13 @@ def main() -> int:
         action="store_true",
         help="Allow scaffolding a DEFER_NOT_SERVER_VERIFIABLE idea in PENDING_DEVICE_OR_USER status.",
     )
+    parser.add_argument(
+        "--allow-track-override",
+        action="store_true",
+        help="Allow --track to differ from stage1c recommended_track.",
+    )
     parser.add_argument("--runs-dir", default=str(ROOT_DIR / "runs"), help="Parent directory for runs.")
-    parser.add_argument("--force", action="store_true", help="Allow overwriting an existing run directory.")
+    parser.add_argument("--force", action="store_true", help="Allow overwriting an existing run directory (preserves non-empty trace_ledger.json).")
     args = parser.parse_args()
 
     stage1c_cand: dict | None = None
@@ -349,6 +359,12 @@ def main() -> int:
             sys.exit("ERROR: --stage1c-json requires --candidate-id")
         s1c_path = Path(args.stage1c_json).expanduser().resolve()
         stage1c_cand = load_stage1c_candidate(s1c_path, args.candidate_id, allow_deferred=args.allow_deferred)
+        rec_track = str(stage1c_cand.get("recommended_track", "")).strip()
+        if rec_track in ("UbiComp", "MobiCom") and rec_track != args.track and not args.allow_track_override:
+            sys.exit(
+                f"ERROR: TRACK_MISMATCH: --track {args.track} != Stage 1C recommended_track {rec_track} "
+                "(pass --allow-track-override to override explicitly)."
+            )
 
     run_dir = Path(args.runs_dir).expanduser().resolve() / args.idea_id
     if run_dir.exists() and not args.force:
@@ -401,15 +417,27 @@ def main() -> int:
         build_state_md(args.idea_id, args.title, args.track, args.profile, args.routes, args.source_paper, stage1c_cand),
         encoding="utf-8",
     )
-    (run_dir / "trace_ledger.json").write_text(
-        json.dumps({
-            "idea_id": args.idea_id,
-            "created_utc": datetime.now(timezone.utc).isoformat(),
-            "consumed_heldout_ids": [],
-            "rounds": [],
-        }, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    ledger_path = run_dir / "trace_ledger.json"
+    preserve_ledger = False
+    if ledger_path.is_file():
+        try:
+            existing_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            if isinstance(existing_ledger, dict) and (
+                existing_ledger.get("consumed_heldout_ids") or existing_ledger.get("rounds")
+            ):
+                preserve_ledger = True
+        except (json.JSONDecodeError, OSError):
+            preserve_ledger = False
+    if not preserve_ledger:
+        ledger_path.write_text(
+            json.dumps({
+                "idea_id": args.idea_id,
+                "created_utc": datetime.now(timezone.utc).isoformat(),
+                "consumed_heldout_ids": [],
+                "rounds": [],
+            }, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
     if stage1c_cand is not None:
         (run_dir / "stage1c_seed.json").write_text(
             json.dumps(stage1c_cand, indent=2, ensure_ascii=False) + "\n",

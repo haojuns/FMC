@@ -25,7 +25,7 @@
     },
     "recommended_track": {
       "type": "string",
-      "enum": ["UbiComp", "MobiCom", "TMC_from_UbiComp", "TMC_from_MobiCom", "Discard"]
+      "enum": ["UbiComp", "MobiCom", "Discard"]
     },
     "one_line_verdict": { "type": "string" },
     "iso_budget_fairness_ok": { "type": "boolean" },

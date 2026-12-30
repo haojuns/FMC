@@ -1,15 +1,15 @@
-# FMC (Fucking MobiCom) v1.0 Auto-Research Pipeline Configuration
+# FMC (Fucking MobiCom) v2.0 Auto-Research Pipeline Configuration
 
 project:
   name: fmc
   display_name: "FMC (Fucking MobiCom)"
-  version: "1.0"
+  version: "2.0"
   release_date: "2026-12-30"
   legacy_dir_name: "mobile-agent-auto-research"
   bridge_bin_dir: "../research-bridge/bin"
   default_discovery_route: "route_a"
   backup_discovery_routes: ["route_b", "route_c"]
-  verification_mode: "server_gpu_only"          # Automated screening/pilot runs on GPU servers; optional edge validation at most on Jetson (NO phone/human study)
+  verification_mode: "server_and_jetson"        # GPU servers primary + Jetson as mobile-device proxy; UbiComp validates via offline real-world traces/datasets/Jetson first (human study is post-validation paper polish, NEVER blocks exploration)
   codebook_v3_path: "/Users/fangmumu/Library/Mobile Documents/com~apple~CloudDocs/PHD/paper-library/analysis/unified_innovation_600/codebook_v3.md"
 
 phd_research_scope:
@@ -55,13 +55,13 @@ models:
     debug_model: "claude-opus-5-6"
     debug_effort: "low"
     env_overrides: ["CLAUDE_BIN", "CLAUDE_GATEKEEPER_MODEL", "CLAUDE_GATEKEEPER_EFFORT"]
-    max_input_chars: 55000
+    max_input_chars: 120000
     process_lock: "../research-bridge/.claude_cli.lock"
     allowed_gates:
-      - "stage1c_screen"                        # Batch full-card two-question Deletion Test + MECH protection + verifiability
+      - "stage1c_screen"                        # Batch full-card Macro-First + two-question Deletion Test + MECH protection + dual-track evidence_mode
       - "spec_fairness"                         # On-demand ONLY (new protocol or fairness dispute; routine checks in check_run_guards.py)
-      - "r1_to_r2"                              # PROCEED / REVISE / PIVOT / DOWNGRADE_TMC / DISCARD + hard constraints
-      - "final_triage"                          # Final MobiCom / UbiComp / TMC / Discard tier verdict
+      - "r1_to_r2"                              # PROCEED / REVISE / PIVOT / DISCARD + hard constraints (no TMC fallback)
+      - "final_triage"                          # Final MobiCom_Level / UbiComp_Level / Discard tier verdict (strict binary bar, no TMC)
       - "tiebreak"                              # Deadlock arbitration after max audit rounds
     enable_stage5_method_polish: true           # Post-win Method storyline tightening (only after paper selection)
   worker:
@@ -95,9 +95,17 @@ route_a_sources:
     - SIGIR
     - WWW
     - ACM MM
-  strict_accepted_only: true                    # Reject under review / submitted / workshop / findings
-  verify_github_code: true                      # Verify GitHub repo exists & has actual source code
-  min_github_stars: 20                          # Only source open-source papers with >= 20 GitHub stars
+  ccf_a_mobile_and_ubicomp:
+    - MobiCom
+    - MobiSys
+    - SenSys
+    - UbiComp
+    - IMWUT
+    - CHI
+  strict_accepted_only: true                    # Reject under review / submitted / workshop / findings / not accepted
+  verify_github_code: true                      # Verify GitHub repo exists & has actual source code (MobiCom track)
+  min_github_stars: 20                          # MobiCom track default >=20 stars; UbiComp trace/dataset track allows >=0 stars
+  ubicomp_min_github_stars: 0
   primary_topics:
     - "agent memory"
     - "memory management"
@@ -125,7 +133,7 @@ ideation_rules:
   require_two_question_deletion_test: true
   require_mobile_design_space_richness: true    # Kill single reward/loss tweaks & thin 10-line rule-solvable pruning
   protect_principled_mech: true
-  defer_non_server_verifiable_ideas: true       # Mark needs_device / needs_user_study as DEFER_NOT_SERVER_VERIFIABLE
+  defer_unsupported_first_claim: true           # Defer ONLY if even the first falsifiable claim cannot run on GPU server, offline real-world trace, or Jetson (never prematurely kill Kollect-style UbiComp ideas)
   require_opus_stage1c_screen: true
   stage1c_model: "claude-opus-5-6"
   stage1c_effort: "high"
@@ -133,24 +141,36 @@ ideation_rules:
 evidence_rules:
   unique_stage_orchestrator: "scripts/advance_stage.py"
   require_precheck_pass_sha256_match: true
-  require_pilot_3in1_gate: true                 # Hygiene cleanup + untruncated bottleneck_exists + deadliest trivial baseline
-  iso_budget_tolerance_frac: 0.10               # Max +-10% byte/budget gap when reporting accuracy delta
+  require_pilot_3in1_gate: true                 # Hygiene cleanup + sequential Phase-0 bottleneck/ceiling check + deadliest trivial & simple-adaptation baselines (NO 300-line script cap)
+  iso_budget_tolerance_frac: 0.10               # Max +-10% RELATIVE gap |B_m - B_c| / B_ref when reporting accuracy delta
   forbid_analytic_only_mobicom_latency: true
   require_task_level_metric_non_pilot: true
-  one_shot_heldout_test_split: true             # Enforced via trace_ledger.json
-  auto_record_killed_to_negatives: true
-  block_hype_words_in_checkpoint: true
+  one_shot_heldout_test_split: true             # Enforced via single root trace_ledger.json (paired ablations share eval_batch_id)
+  require_kill_check_before_negative: true      # Only verified scientific failures (decision_valid=true + kill_check AUDIT_PASS) enter negatives/INDEX.md
+  warn_hype_words_in_checkpoint: true
+
+dual_mechanism_standards:
+  mandatory_two_modules_for_top_venue: true     # Final MobiCom_Level / UbiComp_Level system must contain two coupled mechanisms (M1 + M2)
+  five_criteria:
+    - "1. Orthogonal boundaries forming a closed end-to-end loop (semantic division, not mechanical pipeline slicing)"
+    - "2. Natural synergy without 'two skins' (M2 reuses M1 signals/intermediates or directly solves M1's measured residual bottleneck)"
+    - "3. Independent technical depth per module and subsection (no padding or splitting one simple step into two)"
+    - "4. Independent net gain on the core primary end-to-end metric per module (each survives standalone ablation; no auxiliary metric excuse)"
+    - "5. Unified design language and adaptive criteria across both modules (minimize ad-hoc hand-tuned thresholds)"
 
 tracks_and_tiers:
   top_tracks:
-    UbiComp:
-      focus: "Human-in-the-loop / user-perceived UX metrics (wait time, confirmation rounds, effort, privacy)"
-      reference_papers: ["Kollect"]
     MobiCom:
-      focus: "Mobile/Agent system efficiency metrics (measured GPU latency, peak memory/KV bytes, throughput, scheduling)"
+      focus: "Mobile/Agent system efficiency & hardware-constraint breakthroughs (measured end-to-end latency, peak memory/KV bytes, storage/bandwidth, scheduling efficiency)"
       reference_papers: ["AdaShadow", "TaskIT", "RunFerence", "Agent-X"]
-  unified_fallback_tier: "TMC_Level"
-  discard_tier: "Discard"
+      allowed_evidence_modes: ["server_measured", "jetson_measured"]
+      brainstorm_axes: ["cost_function_rewrite", "information_lower_bound", "contract_boundary_shift", "zero_nn_substitution"]
+    UbiComp:
+      focus: "Human-centric ubiquitous computing & daily interaction value (wait time p95/p99, confirmation/correction effort, low-intrusion assistance, daily data collection & personalization); validate problem validity, mobile utility, and novelty via offline real-world traces/datasets + Jetson first before any late-stage human study"
+      reference_papers: ["Kollect"]
+      allowed_evidence_modes: ["offline_trace", "server_measured", "jetson_measured"]
+      brainstorm_axes: ["daily_user_burden", "missed_context_signal", "intervention_timing", "longitudinal_adaptation"]
+  discard_tier: "Discard"                       # Strict binary top-venue bar: if below MobiCom/UbiComp, Discard outright (NO TMC fallback)
 
 verification_budgets:
   servers:
@@ -159,9 +179,9 @@ verification_budgets:
     - name: "cityu_2"
       gpus: 4
   server_gpu_task_notify_hours: null            # >1h server GPU jobs run autonomously via remote_job.py nohup without advance approval
-  edge_device_scope: "jetson_only"              # No smartphone or human-study testing; optional edge validation at most on Jetson
+  edge_device_scope: "jetson_as_mobile"         # Treat Jetson as mobile-device testbed (no smartphone hardware test; human study deferred to post-validation paper polish)
   jetson_task_notify_hours: 2.5                 # Must notify user before running Jetson jobs estimated >2.5h; <=2.5h autonomous
-  max_parallel_routes_round1: 4
+  max_parallel_routes_round1: 4                 # Up to 4 orthogonal routes (1..4 as warranted; never pad filler routes)
   max_parallel_routes_round2: 3
   max_audit_rounds_per_route: 2
   max_r1_revisions_after_opus: 1

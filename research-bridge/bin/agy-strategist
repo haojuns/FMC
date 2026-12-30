@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Read-only Antigravity strategist wrapper (v2: default Gemini 4 Carbon High + auto-fallback + flock + per-task sessions).
+"""Read-only Antigravity strategist wrapper (FMC v2.0: default Gemini 4 Carbon High + auto-fallback + independent flock + per-task sessions).
 
-Key guarantees (v2):
-  - Acquires exclusive `fcntl.flock` on `<bridge_root>/.agy_cli.lock` shared with `agy-gatekeeper`
-    so concurrent `agy` calls never collide or time out.
+Key guarantees (v2.0):
+  - Acquires exclusive `fcntl.flock` on `<bridge_root>/.agy_cli.lock` (independent of `agy-gatekeeper`'s `.claude_cli.lock`)
+    so concurrent `agy` strategist calls never collide or time out.
   - Default model is `gemini-4-carbon-high` (1200s timeout; prompt-injected schema avoids CFG hang;
     automatically falls back once to `--fallback-model` e.g. `gemini-4-carbon-medium` ONLY on timeout).
   - Separates session files by task type (`strategist_session_id_<task_type>.txt`).
-  - Drops overwriting `strategist_output.{json,md}` aliases; records `inputs_sha256` and appends
-    decision/cost accounting to `.bridge/call_ledger.jsonl`.
+  - Records relative-path `inputs_sha256` (no basename collision) and appends decision/cost accounting to `.bridge/call_ledger.jsonl`.
   - Supports `--opus-verdict` and `--consumed-test-ids` so `failure_replan` / `coupling_design`
     mechanically inherit Opus hard constraints and cannot reuse consumed held-out traces.
 """
@@ -80,6 +79,16 @@ def resolve_agy_bin() -> str:
     )
 
 
+def stable_input_key(p: Path, workdir: Path, existing_keys) -> str:
+    try:
+        rel = str(p.relative_to(workdir))
+    except ValueError:
+        rel = f"{p.parent.name}/{p.name}"
+    if rel not in existing_keys:
+        return rel
+    return str(p)
+
+
 def resolve_input_path(raw: str, workdir: Path) -> Path:
     p = Path(raw).expanduser()
     if p.is_file():
@@ -125,37 +134,48 @@ def extract_structured_payload(envelope: dict) -> dict:
     raise ValueError("could not parse JSON object from agy response")
 
 
-def validate_against_schema(obj: dict, schema: dict) -> list[str]:
-    """Lightweight stdlib validator for top-level & item required keys and enum fields."""
+def validate_against_schema(instance: object, schema: dict, path: str = "$") -> list[str]:
+    """Strict recursive stdlib validator for Draft-07 JSON Schema subset (types, required, enums, additionalProperties)."""
     errors: list[str] = []
-    for k in schema.get("required", []):
-        if k not in obj:
-            errors.append(f"missing top-level required key `{k}`")
-    props = schema.get("properties", {})
-    for k, pspec in props.items():
-        if k not in obj:
-            continue
-        val = obj[k]
-        if "enum" in pspec and val not in pspec["enum"]:
-            errors.append(f"key `{k}`={val!r} not in enum {pspec['enum']}")
-        if pspec.get("type") == "array" and isinstance(val, list):
-            min_items = pspec.get("minItems", 0)
-            if len(val) < min_items:
-                errors.append(f"array `{k}` has {len(val)} items < minItems {min_items}")
-            item_spec = pspec.get("items", {})
-            if isinstance(item_spec, dict) and item_spec.get("type") == "object":
-                req_item = item_spec.get("required", [])
-                item_props = item_spec.get("properties", {})
-                for idx, it in enumerate(val):
-                    if not isinstance(it, dict):
-                        errors.append(f"`{k}[{idx}]` is not an object")
-                        continue
-                    for rk in req_item:
-                        if rk not in it:
-                            errors.append(f"`{k}[{idx}]` missing required key `{rk}`")
-                    for ik, ispec in item_props.items():
-                        if ik in it and "enum" in ispec and it[ik] not in ispec["enum"]:
-                            errors.append(f"`{k}[{idx}].{ik}`={it[ik]!r} not in enum {ispec['enum']}")
+    expected_type = schema.get("type")
+    if expected_type == "object":
+        if not isinstance(instance, dict):
+            return [f"{path}: expected object, got {type(instance).__name__}"]
+        for rk in schema.get("required", []):
+            if rk not in instance:
+                errors.append(f"{path}: missing required key `{rk}`")
+        props = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            for k in instance:
+                if k not in props:
+                    errors.append(f"{path}: unexpected additional property `{k}`")
+        for k, subschema in props.items():
+            if k in instance and isinstance(subschema, dict):
+                errors.extend(validate_against_schema(instance[k], subschema, f"{path}.{k}"))
+    elif expected_type == "array":
+        if not isinstance(instance, list):
+            return [f"{path}: expected array, got {type(instance).__name__}"]
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and len(instance) < min_items:
+            errors.append(f"{path}: array has {len(instance)} items < minItems {min_items}")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, elem in enumerate(instance):
+                errors.extend(validate_against_schema(elem, item_schema, f"{path}[{idx}]"))
+    elif expected_type == "string":
+        if not isinstance(instance, str):
+            return [f"{path}: expected string, got {type(instance).__name__}"]
+    elif expected_type == "boolean":
+        if not isinstance(instance, bool):
+            return [f"{path}: expected boolean, got {type(instance).__name__}"]
+    elif expected_type == "integer":
+        if isinstance(instance, bool) or not isinstance(instance, int):
+            return [f"{path}: expected integer, got {type(instance).__name__}"]
+    elif expected_type == "number":
+        if isinstance(instance, bool) or not isinstance(instance, (int, float)):
+            return [f"{path}: expected number, got {type(instance).__name__}"]
+    if "enum" in schema and instance not in schema["enum"]:
+        errors.append(f"{path}: value {instance!r} not in enum {schema['enum']}")
     return errors
 def extract_json_envelope(stdout_text: str) -> dict:
     stripped = stdout_text.strip()
@@ -199,42 +219,51 @@ def build_strategist_prompt(
 ) -> str:
     task_guidance = {
         "brainstorm": (
-            "Task: Stage 1B First-Principles Brainstorming for Mobile + Agent systems (MobiCom/UbiComp/TMC; server-GPU verifiable).\n"
+            "Task: Stage 1B First-Principles Brainstorming for TWO DISTINCT top-venue tracks: MobiCom (mobile systems efficiency) vs. UbiComp (human-centric ubiquitous/daily interaction). NO TMC fallback.\n"
             "PhD Research Scope (PRIORITIZE): On-device Adaptation (AI pipeline + Mobile constraints; data + model -> agent) across 3 core operations: "
             "(1) Data collection, (2) Memory management (Memory/Storage/Isolation/Update constraints), (3) Model adaptation.\n"
             "Rules:\n"
-            "- Anchor every idea in a REAL, meaningful, important, practical mobile/agent problem (NEVER a contrived benchmark-only toy bottleneck).\n"
+            "- Anchor every idea in a REAL, meaningful, important, practical problem (NEVER a contrived benchmark-only toy bottleneck).\n"
             "- Favor MINIMAL EFFECTIVE DESIGN specific to the target mobile/agent application: every component must map 1-to-1 to a concrete challenge; NEVER pad complexity or bolt on generic ML tricks.\n"
             "- Be bold in mechanism and problem framing, NEVER in decorative buzzwords (and do NOT write defensive boilerplate essays trying to pre-rebut reviewers).\n"
-            "- AVOID thin/boring ideas: do NOT propose mere single RL-reward/loss tweaks (e.g. generic prefill reward swap) or problems already 80% solved by a 10-line filtering rule; every idea must have rich mobile-focused design space.\n"
-            "- Generate >=4 distinct ideas (>=2 `steady`, >=2 `wild_card`) using these 4 `question_axis` values:\n"
-            "  1. `cost_function_rewrite` (change the dominant latency/memory/token cost term)\n"
-            "  2. `information_lower_bound` (skip/compress/reuse via measurable workload redundancy)\n"
-            "  3. `contract_boundary_shift` (rewrite I/O, planning, or execution boundary)\n"
-            "  4. `zero_nn_substitution` (replace heavy neural component with formal statistical/combinatorial/static primitive)\n"
+            "- AVOID thin/boring ideas: do NOT propose mere single RL-reward/loss tweaks or problems already 80% solved by a 10-line filtering rule; every idea must have rich mobile design space.\n"
+            "- Generate >=4 distinct ideas (>=2 `steady`, >=2 `wild_card`) using the track-appropriate `question_axis`:\n"
+            "  * MobiCom track axes (ALWAYS estimate ideal end-to-end ceiling if mechanism were free & perfect!):\n"
+            "    1. `cost_function_rewrite` (change dominant latency/memory/storage/token cost term)\n"
+            "    2. `information_lower_bound` (skip/compress/reuse via measurable workload redundancy)\n"
+            "    3. `contract_boundary_shift` (rewrite I/O, planning, or execution boundary)\n"
+            "    4. `zero_nn_substitution` (replace heavy neural component with formal statistical/combinatorial/static primitive)\n"
+            "  * UbiComp track axes (ONLY tag `target_track='UbiComp'` when primary value serves human daily interaction/burden/data collection — NEVER label pure kernel speedups as UbiComp!):\n"
+            "    5. `daily_user_burden` (reduce repeated waiting, confirmations, descriptions, or corrections in daily workflows)\n"
+            "    6. `missed_context_signal` (exploit existing daily context signals to eliminate manual effort)\n"
+            "    7. `intervention_timing` (decide when proactive help helps vs. interrupts/harms)\n"
+            "    8. `longitudinal_adaptation` (adapt across evolving user habits, tasks, and environments over days/weeks)\n"
             "- Pick one primary `codebook_v3_engine` (`SET|GOAL|INS|MECH|CAP|BOUND|XFER|PRIN|INFRA`; `MECH` is valid).\n"
             "- Keep each field concise (1-2 crisp plain sentences, no fluff).\n"
-            "- Prefer `verifiability='gpu_proxy_ok'` when feasible; tag `needs_device`/`needs_user_study` honestly otherwise."
+            "- Classify `verifiability` honestly (`gpu_proxy_ok` | `offline_trace_ok` | `jetson_ok` | `needs_device` | `needs_user_study`): Kollect-style UbiComp ideas verifiable on recorded real-world traces/datasets or Jetson first should be tagged `offline_trace_ok` or `gpu_proxy_ok`, NOT `needs_user_study`."
         ),
         "gap_analysis": (
             "Task mode: GAP ANALYSIS (Route A: CCF-A open-source paper -> Mobile+Agent reality gap).\n"
             "Deeply analyze which server-centric assumptions break under mobile/agent constraints "
-            "and can be measured honestly on our GPU server without fabricated analytic formulas."
+            "and can be measured honestly on our GPU server, offline real-world traces, or Jetson without fabricated analytic formulas."
         ),
         "branch_plan": (
-            "Task mode: ROUND 1 ORTHOGONAL BRANCH PLAN.\n"
-            "Propose 3-4 genuinely orthogonal MINIMAL EFFECTIVE DESIGN routes to attack the validated bottleneck. "
+            "Task mode: ROUND 1 ORTHOGONAL BRANCH PLAN (1-4 routes as genuinely warranted — NEVER pad filler routes).\n"
+            "Propose 1-4 genuinely orthogonal MINIMAL EFFECTIVE DESIGN routes to attack the validated bottleneck. "
             "Reject both pure engineering hacks AND over-engineered complexity that has a simpler, more intuitive alternative. "
             "Every route MUST carry: closely related-work anchor & why simple adaptation fails, specific target-application challenge, "
             "principled core idea mapped 1-to-1 to that challenge, explicit equal-budget overhead accounting, deadliest trivial + simple-adaptation baseline comparison, "
             "and a numeric kill condition."
         ),
         "coupling_design": (
-            "Task mode: ROUND 2 DUAL-MECHANISM COUPLING DESIGN.\n"
+            "Task mode: ROUND 2 DUAL-MECHANISM COUPLING DESIGN (Mandatory 2-module MobiCom/UbiComp bar).\n"
             "Given Round 1 audited winner (Mechanism 1 / Anchor) and empirical residual-bottleneck diagnosis, "
-            "propose ONLY minimal-effective Mechanism 2 (Synergy) directions strictly forced by the measured residual bottleneck "
-            "(NEVER pad M2 for module count; if a simpler intuitive fix solves the residual bottleneck, say so honestly), "
-            "forming a single bidirectionally coupled, application-specific framework matching AdaShadow / TaskIT / Kollect / RunFerence / Agent-X granularity."
+            "design Mechanism 2 (Synergy) strictly satisfying ALL 5 Dual-Mechanism Standards:\n"
+            "  1. Orthogonal semantic boundaries forming a closed end-to-end loop (not mechanical pipeline slicing).\n"
+            "  2. Natural synergy — M2 reuses M1 intermediates/signals or directly solves M1's measured residual bottleneck (no 'two skins').\n"
+            "  3. Independent non-trivial depth in both modules and their subsections (no artificial splitting or hack-bundling).\n"
+            "  4. Independent net gain on the core primary end-to-end metric (each module survives standalone ablation; no auxiliary-metric excuse).\n"
+            "  5. Unified design language and adaptive criteria across both modules (minimize independent hand-tuned thresholds)."
         ),
         "failure_replan": (
             "Task mode: FAILURE ATTRIBUTION & RESOURCE REALLOCATION.\n"
@@ -257,7 +286,7 @@ def build_strategist_prompt(
 
     parts = [
         "You are the Chief Research Strategist (Gemini 4 Carbon) for a Mobile + Agent systems lab targeting "
-        "MobiCom / MobiSys / SenSys / UbiComp (and TMC fallback). Current validation runs on GPU servers.",
+        "STRICTLY MobiCom (incl. MobiSys/SenSys) and UbiComp (NO TMC fallback). Validation runs on GPU servers, offline real-world traces, and Jetson.",
         tool_rule,
         task_guidance,
     ]
@@ -424,8 +453,9 @@ def main() -> int:
     context_blocks: list[tuple[str, str]] = []
     for raw_path in args.input_file:
         p = resolve_input_path(raw_path, workdir)
-        inputs_sha256[p.name] = sha256_file(p)
-        context_blocks.append((p.name, p.read_text(encoding="utf-8").strip()))
+        pk = stable_input_key(p, workdir, inputs_sha256)
+        inputs_sha256[pk] = sha256_file(p)
+        context_blocks.append((pk, p.read_text(encoding="utf-8").strip()))
 
     opus_constraints_block: str | None = None
     opus_verdict_sha256: str | None = None

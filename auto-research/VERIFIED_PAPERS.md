@@ -52,6 +52,8 @@
 | Beyond RAG for Agent Memory: Retrieval by Decoupling and Aggregation (xMemory) | NeurIPS 2026 | `2602.02007` | `HU-xiaobai/xMemory` | `stage2_gpu_verified` | `ubiquitous_offline_mem_2026/parallel_o1_o2/track1_runtime_profile` | Stage 2 Phase-0 falsified & archived (NKB-17: 120-msg short screen AUDIT_PASS + 419-msg 152-QA full_conv0 permanent KILL) |
 | FluxMem: Adaptive Hierarchical Memory for Streaming Video Understanding | CVPR 2026 | `2603.02096` | `ShareLab-SII/FluxMem` | `stage2_gpu_verified` | `2026-12_FluxMem_ReversibleROI` | Stage 2 pilot/Phase-0 falsified & archived (kill_check AUDIT_PASS, 0 P0) |
 | PlugMem: A Task-Agnostic Plugin Memory Module for LLM Agents | ICML 2026 | `2603.03296` | `TIMAN-group/PlugMem` | `stage2_gpu_verified` | `2026-12_PlugMem_ParamResidual` | Stage 2 pilot/Phase-0 falsified & archived (kill_check AUDIT_PASS, 0 P0) |
+| delta-mem: Efficient Online Memory for Large Language Models | NeurIPS 2026 | `2605.12357` | `declare-lab/delta-Mem` | `stage2_gpu_verified` | `2026-12_DeltaMem_PersistentAdmission` | Stage 2 initialized (2026-12-30) |
+| TokMem: One-Token Procedural Memory for Large Language Models | ICLR 2026 | `2510.00444` | `MANGA-UOFA/TokMem` | `stage2_gpu_verified` | `2026-12_TokMem_DualPolaritySafety` | Stage 2 initialized (2026-12-30) |
 
 ## 2. Stage 1B/1C 已完成脑暴与 Opus 筛查的顶会源论文（`stage1c_screened`，17 篇）
 

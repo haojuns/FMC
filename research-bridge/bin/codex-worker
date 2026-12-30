@@ -162,7 +162,7 @@ def main() -> int:
         default=None,
         help="Resume an existing worker session ID, or omit ID to reuse .bridge/worker_session_id.txt.",
     )
-    parser.add_argument("--timeout", type=int, default=1800, help="Command timeout in seconds (default: 1800).")
+    parser.add_argument("--timeout", type=int, default=2400, help="Command timeout in seconds (default: 2400).")
     args = parser.parse_args()
 
     workdir = Path(args.workdir).expanduser().resolve()
@@ -221,8 +221,8 @@ def main() -> int:
         "--skip-git-repo-check",
         "-m",
         args.model,
-        "-c",
-        f'model_reasoning_effort="{args.effort}"',
+        "--effort",
+        args.effort,
         "-c",
         'approval_policy="never"',
         "-c",

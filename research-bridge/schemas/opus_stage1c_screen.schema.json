@@ -51,6 +51,7 @@
           "heuristic_or_routine_flag",
           "deadliest_trivial_baseline",
           "verifiability",
+          "evidence_mode",
           "first_falsifiable_observation",
           "recommended_track",
           "verdict",
@@ -99,12 +100,16 @@
           "deadliest_trivial_baseline": { "type": "string" },
           "verifiability": {
             "type": "string",
-            "enum": ["gpu_proxy_ok", "needs_device", "needs_user_study"]
+            "enum": ["gpu_proxy_ok", "offline_trace_ok", "jetson_ok", "needs_device", "needs_user_study"]
+          },
+          "evidence_mode": {
+            "type": "string",
+            "enum": ["server_measured", "offline_trace", "jetson_measured", "unsupported"]
           },
           "first_falsifiable_observation": { "type": "string" },
           "recommended_track": {
             "type": "string",
-            "enum": ["UbiComp", "MobiCom", "TMC_only", "Discard"]
+            "enum": ["UbiComp", "MobiCom", "Discard"]
           },
           "verdict": {
             "type": "string",

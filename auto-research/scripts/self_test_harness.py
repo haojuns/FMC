@@ -86,9 +86,11 @@ def test_syntax_and_schemas() -> None:
     for yml in (ROOT_DIR / "config").glob("*.yaml"):
         cfg_by_name[yml.name] = yaml.safe_load(yml.read_text(encoding="utf-8"))
     pipe = cfg_by_name.get("pipeline.yaml", {})
-    assert_eq(pipe.get("project", {}).get("version") == "1.0", f"expected FMC v1.0 in pipeline.yaml, got {pipe.get('project')}")
+    assert_eq(pipe.get("project", {}).get("version") == "2.0", f"expected FMC v2.0 in pipeline.yaml, got {pipe.get('project')}")
+    assert_eq("unified_fallback_tier" not in pipe.get("tracks", {}), f"TMC fallback must be deleted from pipeline.yaml: {pipe.get('tracks')}")
+    assert_eq(len(pipe.get("dual_mechanism_standards", {}).get("five_criteria", [])) == 5, "expected 5 dual-mechanism standards in pipeline.yaml")
     vb = pipe.get("verification_budgets", {})
-    assert_eq(vb.get("edge_device_scope") == "jetson_only", f"expected edge_device_scope=jetson_only, got {vb}")
+    assert_eq(vb.get("edge_device_scope") == "jetson_as_mobile", f"expected edge_device_scope=jetson_as_mobile, got {vb}")
     assert_eq(vb.get("jetson_task_notify_hours") == 2.5, f"expected jetson_task_notify_hours=2.5, got {vb}")
     assert_eq(vb.get("server_gpu_task_notify_hours") is None, f"expected server_gpu_task_notify_hours=None, got {vb}")
     cr = pipe.get("convergence_and_reporting", {})
@@ -96,9 +98,10 @@ def test_syntax_and_schemas() -> None:
         cr.get("require_end_to_end_primary_metric_net_gain_per_module") is True
         and cr.get("forbid_auxiliary_metric_excuse") is True
         and cr.get("plain_language_with_concrete_example_reporting") is True,
-        f"FMC v1.0 convergence_and_reporting contract incomplete: {cr}",
+        f"FMC v2.0 convergence_and_reporting contract incomplete: {cr}",
     )
     models = pipe.get("models", {})
+    assert_eq(models.get("gatekeeper", {}).get("max_input_chars") == 120000, f"expected max_input_chars=120000, got {models.get('gatekeeper')}")
     assert_eq(
         models.get("worker", {}).get("model") == "gpt-6.3-astra"
         and models.get("worker", {}).get("effort") == "max",
@@ -111,20 +114,45 @@ def test_syntax_and_schemas() -> None:
         and models.get("auditor", {}).get("final_effort") == "max",
         f"expected auditor gpt-6.3-astra max across all phases in pipeline.yaml, got {models.get('auditor')}",
     )
-    print("PASS [1/17] syntax, JSON schemas, and FMC v1.0 YAML contract")
+    print("PASS [1/20] syntax, JSON schemas, and FMC v2.0 YAML contract (zero TMC, Jetson-as-mobile, 5 module rules)")
 
 
 def test_fetcher_acceptance_filter() -> None:
     mod = load_module(FETCHER, "fetcher_mod")
     assert_eq(mod.detect_accepted_venues("Accepted at ICLR 2026") == ["ICLR"], "should accept ICLR 2026")
     assert_eq(mod.detect_accepted_venues("Camera-ready version for ICML 2026") == ["ICML"], "should accept ICML 2026")
+    assert_eq(mod.detect_accepted_venues("Accepted at MobiCom 2026") == ["MobiCom"], "should accept MobiCom 2026")
+    ub_v = mod.detect_accepted_venues("To appear in PACM IMWUT / UbiComp 2026")
+    assert_eq("UbiComp" in ub_v and "IMWUT" in ub_v, f"should accept UbiComp/IMWUT 2026, got {ub_v}")
+    assert_eq(mod.detect_accepted_venues("Not accepted at ICLR 2026") == [], "must reject 'Not accepted at ICLR 2026'")
+    assert_eq(mod.detect_accepted_venues("Rejected from NeurIPS 2026") == [], "must reject 'Rejected from NeurIPS 2026'")
     assert_eq(mod.detect_accepted_venues("Under review at ICLR 2027") == [], "must reject under review")
     assert_eq(mod.detect_accepted_venues("Submitted to CVPR 2027") == [], "must reject submitted")
     assert_eq(mod.detect_accepted_venues("Accepted at NeurIPS 2026 Workshop on Agents") == [], "must reject workshop")
     assert_eq(mod.detect_accepted_venues("Findings of ACL 2026") == [], "must reject Findings")
     assert_eq(mod.detect_accepted_venues("20 pages, submit to AAAI 2027") == [], "must reject submit to")
     assert_eq(mod.detect_accepted_venues("Accepted to AAAI-27 Demo track") == [], "must reject Demo")
-    print("PASS [2/17] fetcher strict accepted-only filter")
+
+    # Verify dual-track min-stars defaults & verified canonical_url preference in emit_source_briefs
+    rc_m, out_m, _ = run_cmd([sys.executable, str(FETCHER), "--track", "MobiCom", "--dry-run"])
+    rc_u, out_u, _ = run_cmd([sys.executable, str(FETCHER), "--track", "UbiComp", "--dry-run"])
+    assert_eq(rc_m == 0 and json.loads(out_m)["min_stars"] == 20, f"MobiCom default min_stars must be 20: {out_m}")
+    assert_eq(rc_u == 0 and json.loads(out_u)["min_stars"] == 0, f"UbiComp default min_stars must be 0: {out_u}")
+    with tempfile.TemporaryDirectory(prefix="fetcher_brief_") as btd:
+        bp_list = mod.emit_source_briefs([{
+            "title": "Dual Repo Test Paper",
+            "accepted_ccf_a_venues": ["MobiCom"],
+            "comment": "Accepted at MobiCom 2026",
+            "published": "2026-10-01",
+            "url": "https://arxiv.org/abs/2610.12345",
+            "authors": ["A. Author"],
+            "github_repos": ["https://github.com/org/empty-readme", "https://github.com/org/real-code"],
+            "github_verification": {"canonical_url": "https://github.com/org/real-code", "stars": 42, "files": ["src"]},
+            "abstract": "Pure factual abstract.",
+        }], Path(btd))
+        btxt = Path(bp_list[0]).read_text(encoding="utf-8")
+        assert_eq("https://github.com/org/real-code" in btxt and "empty-readme" not in btxt, f"brief must emit verified canonical_url: {btxt}")
+    print("PASS [2/20] fetcher strict accepted-only filter (incl. negation, MobiCom/UbiComp venues, dual-track stars, canonical URL)")
 
 
 def test_source_brief_guard(tmp: Path) -> None:
@@ -146,7 +174,7 @@ def test_source_brief_guard(tmp: Path) -> None:
     if legacy.is_file():
         rc3, _, _ = run_cmd([sys.executable, str(GUARD), "--mode", "source_brief", str(legacy)])
         assert_eq(rc3 == 1, "must catch priming in legacy P1 source_brief.md")
-    print("PASS [3/17] zero-priming source_brief guard")
+    print("PASS [3/20] zero-priming source_brief guard")
 
 
 def test_stage1c_and_init_run(tmp: Path) -> None:
@@ -161,6 +189,10 @@ def test_stage1c_and_init_run(tmp: Path) -> None:
                 "plain_language_core": "Replace backprop layer ranking with forward feature KL + DP.",
                 "codebook_v3_engine": "MECH",
                 "phd_scope_fit": "core_model_adaptation",
+                "problem_significance_ok": True,
+                "minimal_effective_design_ok": True,
+                "simple_adaptation_rebuttal_ok": True,
+                "simple_adaptation_baseline": "Uniform last-k layer tuning",
                 "mobile_design_space_ok": True,
                 "design_space_assessment": "Couples forward-only scoring with latency-calibrated DP scheduling.",
                 "deleted_claim_loss": "Without forward KL + DP, latency-constrained accuracy collapses under shift.",
@@ -169,25 +201,55 @@ def test_stage1c_and_init_run(tmp: Path) -> None:
                 "heuristic_or_routine_flag": False,
                 "deadliest_trivial_baseline": "Uniform last-k layer tuning at equal memory budget",
                 "verifiability": "gpu_proxy_ok",
+                "evidence_mode": "server_measured",
                 "first_falsifiable_observation": "Compare forward-KL DP vs last-k on shifting benchmark on GPU.",
                 "recommended_track": "MobiCom",
                 "verdict": "KEEP_TOP_CANDIDATE",
                 "reason": "Principled MECH substitution.",
             },
             {
+                "idea_id": "U1",
+                "plain_language_core": "Offline-trace validated adaptive user-burden compression for mobile data collection.",
+                "codebook_v3_engine": "GOAL",
+                "phd_scope_fit": "core_data_collection",
+                "problem_significance_ok": True,
+                "minimal_effective_design_ok": True,
+                "simple_adaptation_rebuttal_ok": True,
+                "simple_adaptation_baseline": "Fixed-interval sampling on trace",
+                "mobile_design_space_ok": True,
+                "design_space_assessment": "Joint slot-aligned trigger and Jetson-runnable lightweight matcher.",
+                "deleted_claim_loss": "Without adaptive trigger, user confirmation turns double on real traces.",
+                "distinguishing_control": "Uniform fixed-interval prompt trigger at equal budget.",
+                "passes_deletion_test": True,
+                "heuristic_or_routine_flag": False,
+                "deadliest_trivial_baseline": "Fixed-interval prompt trigger at equal confirmation budget",
+                "verifiability": "offline_trace_ok",
+                "evidence_mode": "offline_trace",
+                "first_falsifiable_observation": "Replay public user-interaction traces + Jetson latency.",
+                "recommended_track": "UbiComp",
+                "verdict": "KEEP_TOP_CANDIDATE",
+                "reason": "Kollect-style UbiComp idea verifiable on offline traces before late-stage user study.",
+            },
+            {
                 "idea_id": "D1",
                 "plain_language_core": "Lazy video summarization triggered only on user query.",
                 "codebook_v3_engine": "GOAL",
+                "phd_scope_fit": "core_data_collection",
+                "problem_significance_ok": True,
+                "minimal_effective_design_ok": True,
+                "simple_adaptation_rebuttal_ok": True,
+                "mobile_design_space_ok": True,
                 "deleted_claim_loss": "Without lazy query commit, idle stream encoding energy explodes.",
                 "distinguishing_control": "Uniform frame sampling at equal buffer bytes.",
                 "passes_deletion_test": True,
                 "heuristic_or_routine_flag": False,
                 "deadliest_trivial_baseline": "Uniform lazy sampling over compressed ring buffer",
                 "verifiability": "needs_device",
+                "evidence_mode": "unsupported",
                 "first_falsifiable_observation": "Measure phone codec power + 64MB buffer retention.",
                 "recommended_track": "UbiComp",
                 "verdict": "DEFER_NOT_SERVER_VERIFIABLE",
-                "reason": "Strong idea, deferred out of server-only queue.",
+                "reason": "Strong idea, deferred out of server+Jetson queue.",
             },
             {
                 "idea_id": "T1",
@@ -226,20 +288,30 @@ def test_stage1c_and_init_run(tmp: Path) -> None:
                 "reason": "Routine heuristic.",
             },
         ],
-        "recommended_for_pilot": ["M1"],
+        "recommended_for_pilot": ["M1", "U1"],
         "deferred_not_server_verifiable": ["D1"],
         "killed_as_heuristic_or_jargon": ["H1"],
         "killed_as_crowded_or_weak": [],
         "checked_artifacts": ["ALL_UNRANKED_CARDS.md"],
     }), encoding="utf-8")
 
-    # MECH + gpu_proxy_ok passes
+    # MECH + gpu_proxy_ok AND Kollect-style UbiComp offline_trace_ok both PASS in v2.0 server+Jetson mode
     rc_m1, out_m1, _ = run_cmd([sys.executable, str(GUARD), "--mode", "stage1c", str(s1c), "--idea-id", "M1"])
     assert_eq(rc_m1 == 0, f"M1 (MECH, gpu_proxy_ok) should pass: {out_m1}")
+    rc_u1, out_u1, _ = run_cmd([sys.executable, str(GUARD), "--mode", "stage1c", str(s1c), "--idea-id", "U1"])
+    assert_eq(rc_u1 == 0, f"U1 (UbiComp offline_trace_ok) should pass: {out_u1}")
 
-    # Deferred needs_device blocked in server-only mode
+    # Fail-closed check: missing problem_significance_ok on kept item must FAIL in v2.0 (without --legacy-compat)
+    s1c_missing_macro = tmp / "opus_verdict_missing_macro.json"
+    mm_payload = json.loads(s1c.read_text(encoding="utf-8"))
+    mm_payload["screened_ideas"][0].pop("problem_significance_ok", None)
+    s1c_missing_macro.write_text(json.dumps(mm_payload), encoding="utf-8")
+    rc_mm, out_mm, _ = run_cmd([sys.executable, str(GUARD), "--mode", "stage1c", str(s1c_missing_macro), "--idea-id", "M1"])
+    assert_eq(rc_mm == 1 and "problem significance" in out_mm, f"missing macro bool must fail-closed: {out_mm}")
+
+    # Deferred needs_device blocked in server+Jetson mode
     rc_d1, _, _ = run_cmd([sys.executable, str(GUARD), "--mode", "stage1c", str(s1c), "--idea-id", "D1"])
-    assert_eq(rc_d1 == 1, "D1 (needs_device) must be blocked in server-only mode")
+    assert_eq(rc_d1 == 1, "D1 (needs_device) must be blocked in server+Jetson mode")
 
     # Heuristic blocked
     rc_h1, _, _ = run_cmd([sys.executable, str(GUARD), "--mode", "stage1c", str(s1c), "--idea-id", "H1"])
@@ -257,13 +329,19 @@ def test_stage1c_and_init_run(tmp: Path) -> None:
     rc_oos, out_oos, _ = run_cmd([sys.executable, str(GUARD), "--mode", "stage1c", str(s1c_oos), "--idea-id", "M1"])
     assert_eq(rc_oos == 1 and "out_of_scope" in out_oos, f"out_of_scope must be blocked: {out_oos}")
 
-    # init_idea_run.py blocks H1, succeeds on M1 and injects deadliest_trivial_baseline
+    # init_idea_run.py blocks H1 and track mismatch, succeeds on M1 and protects non-empty trace_ledger under --force
     runs_dir = tmp / "runs"
     rc_bad_init, _, _ = run_cmd([
         sys.executable, str(INIT_RUN), "test_h1", "--track", "MobiCom",
         "--stage1c-json", str(s1c), "--candidate-id", "H1", "--runs-dir", str(runs_dir),
     ])
     assert_eq(rc_bad_init != 0, "init_idea_run must reject killed candidate H1")
+
+    rc_tm_init, _, err_tm = run_cmd([
+        sys.executable, str(INIT_RUN), "test_m1_wrong_track", "--track", "UbiComp",
+        "--stage1c-json", str(s1c), "--candidate-id", "M1", "--runs-dir", str(runs_dir),
+    ])
+    assert_eq(rc_tm_init != 0 and "TRACK_MISMATCH" in err_tm, f"init_idea_run must block track mismatch: {err_tm}")
 
     rc_ok_init, out_ok_init, err_ok_init = run_cmd([
         sys.executable, str(INIT_RUN), "test_m1", "--title", "KL DP", "--track", "MobiCom",
@@ -272,10 +350,19 @@ def test_stage1c_and_init_run(tmp: Path) -> None:
     assert_eq(rc_ok_init == 0, f"init_idea_run M1 failed: {out_ok_init} {err_ok_init}")
     pilot_spec = (runs_dir / "test_m1" / "pilot" / "task_spec.md").read_text(encoding="utf-8")
     assert_eq("Uniform last-k layer tuning at equal memory budget" in pilot_spec, "deadliest_trivial_baseline not injected!")
-    assert_eq((runs_dir / "test_m1" / "trace_ledger.json").is_file(), "trace_ledger.json not created!")
+    ledger_p = runs_dir / "test_m1" / "trace_ledger.json"
+    assert_eq(ledger_p.is_file(), "trace_ledger.json not created!")
     state_md = (runs_dir / "test_m1" / "STATE.md").read_text(encoding="utf-8")
-    assert_eq("Stage 1D scoop_check.json" in state_md, "STATE.md missing Stage 1D scoop_check checkbox!")
-    print("PASS [4/17] stage1c MECH/verifiability guard + init_idea_run auto-injection")
+    assert_eq("Stage 1D scoop_check.json" in state_md and "TMC" not in state_md, f"STATE.md must include Stage 1D and zero TMC: {state_md}")
+
+    # Non-empty trace_ledger must survive --force re-init!
+    ledger_p.write_text(json.dumps({"consumed_heldout_ids": ["locked_t1"], "rounds": [{"route_id": "r1", "heldout_ids": ["locked_t1"]}]}), encoding="utf-8")
+    rc_force, _, _ = run_cmd([
+        sys.executable, str(INIT_RUN), "test_m1", "--title", "KL DP", "--track", "MobiCom",
+        "--stage1c-json", str(s1c), "--candidate-id", "M1", "--runs-dir", str(runs_dir), "--force",
+    ])
+    assert_eq(rc_force == 0 and "locked_t1" in ledger_p.read_text(encoding="utf-8"), "--force must preserve non-empty trace_ledger.json!")
+    print("PASS [4/20] stage1c Fail-Closed / UbiComp offline_trace / init_idea_run track-alignment & ledger preservation")
 
 
 def _write_valid_route(
@@ -402,7 +489,7 @@ def test_dispatch_worker_and_route_guards(tmp: Path) -> None:
 
     rc_good, out_good, _ = run_cmd([sys.executable, str(ADVANCE), "dispatch-worker", str(r_ok), "--heldout-ids", "t20,t21", "--dry-run"])
     assert_eq(rc_good == 0 and "DISPATCH_APPROVED_DRY_RUN" in out_good, f"valid dispatch should pass: {out_good}")
-    print("PASS [5/17] advance_stage dispatch-worker precheck SHA-256 & held-out lock")
+    print("PASS [5/20] advance_stage dispatch-worker precheck SHA-256 & held-out lock")
 
     # 4. Route guard checks: non-iso-byte (>10%), analytic_proxy latency, missing task_level_metric
     r_noniso = run_dir / "round1" / "route_noniso"
@@ -433,7 +520,7 @@ def test_dispatch_worker_and_route_guards(tmp: Path) -> None:
     post_p.write_text(json.dumps(post_obj), encoding="utf-8")
     rc_req_max, out_req_max, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", "--require-xhigh", str(r_ok)])
     assert_eq(rc_req_max == 0 and "GUARD_PASS" in out_req_max, f"--require-xhigh must accept max-effort postcheck: {out_req_max}")
-    print("PASS [6/17] route guard (iso-budget +-10%, measured_gpu, task-level metric, SHA-256, max/xhigh final effort)")
+    print("PASS [6/20] route guard (iso-budget +-10%, measured_gpu, task-level metric, SHA-256, max/xhigh final effort)")
 
 
 def test_checkpoint_and_fairness_and_replan(tmp: Path) -> None:
@@ -489,7 +576,7 @@ def test_checkpoint_and_fairness_and_replan(tmp: Path) -> None:
     diag_cp.write_text("# DIAGNOSIS Checkpoint\n" + good_cp.read_text(encoding="utf-8"), encoding="utf-8")
     rc_d2, out_d2, _ = run_cmd([sys.executable, str(GUARD), "--mode", "checkpoint", str(diag_cp), "--intent", "diagnose"])
     assert_eq(rc_d2 == 0, f"diagnose checkpoint should pass for diagnostic review: {out_d2}")
-    print("PASS [7/17] checkpoint guard (auto-discovery, empty template, hype lint, promote vs. diagnose)")
+    print("PASS [7/20] checkpoint guard (auto-discovery, empty template, hype lint, promote vs. diagnose)")
 
     # Spec fairness missing_trivial_baselines MUST BE ERROR (not warning!)
     sf = tmp / "opus_verdict_spec_fairness.json"
@@ -506,7 +593,7 @@ def test_checkpoint_and_fairness_and_replan(tmp: Path) -> None:
     }), encoding="utf-8")
     rc_sf, out_sf, _ = run_cmd([sys.executable, str(GUARD), "--mode", "spec_fairness", str(sf)])
     assert_eq(rc_sf == 1 and "missing deadly trivial baseline" in out_sf, f"missing trivial baseline must be ERROR: {out_sf}")
-    print("PASS [8/17] spec_fairness upgrades missing_trivial_baselines to hard ERROR")
+    print("PASS [8/20] spec_fairness upgrades missing_trivial_baselines to hard ERROR")
 
     # Replan constraints: must inherit Opus SHA-256, iso-budget, and never reuse consumed held-out IDs
     ov = tmp / "opus_verdict_r1_to_r2.json"
@@ -540,7 +627,7 @@ def test_checkpoint_and_fairness_and_replan(tmp: Path) -> None:
         "--opus-verdict", str(ov), "--trace-ledger", str(ledger),
     ])
     assert_eq(rc_gr == 0, f"valid replan inheriting Opus constraints should PASS: {out_gr}")
-    print("PASS [9/17] replan_constraints guard (Opus SHA-256 + iso-budget + held-out non-reuse)")
+    print("PASS [9/20] replan_constraints guard (Opus SHA-256 + iso-budget + held-out non-reuse)")
 
 
 def test_auditor_snapshot_isolation(tmp: Path) -> None:
@@ -568,7 +655,7 @@ def test_auditor_snapshot_isolation(tmp: Path) -> None:
     finally:
         import shutil
         shutil.rmtree(snap_ws.parent, ignore_errors=True)
-    print("PASS [10/17] codex-auditor /tmp snapshot physical isolation")
+    print("PASS [10/20] codex-auditor /tmp snapshot physical isolation")
 
 
 def test_code_provenance_binding(tmp: Path) -> None:
@@ -632,7 +719,7 @@ def test_code_provenance_binding(tmp: Path) -> None:
     }), encoding="utf-8")
     rc_rm, out_rm, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", str(r_prov)])
     assert_eq(rc_rm == 1 and "PROVENANCE_MISMATCH" in out_rm, f"remote PROVENANCE_MISMATCH must fail route guard: {out_rm}")
-    print("PASS [11/17] execution code SHA-256 provenance binding & route guard check")
+    print("PASS [11/20] execution code SHA-256 provenance binding & route guard check")
 
 
 def _make_scoop_payload(
@@ -683,6 +770,13 @@ def _make_scoop_payload(
         "queries_run": queries,
         "sources_checked": sources,
         "module_collisions": collisions,
+        "simple_adaptation_barriers": [
+            {
+                "prior_work": "LESS (ICML'24)",
+                "naive_adaptation": "Run LESS with rank-4 LoRA on edge buffer",
+                "why_adaptation_fails": "Warmup full-backward gradient projection exceeds the mobile 4 GiB VRAM ceiling by >3x even at rank 4.",
+            }
+        ],
         "verdict": verdict,
         "differentiation_plan": differentiation_plan if differentiation_plan is not None else [],
         "summary": summary,
@@ -717,17 +811,26 @@ def test_pilot_phase0_pre_gate(tmp: Path) -> None:
     assert_eq(rc_skip == 0 and "DISPATCH_APPROVED_DRY_RUN" in out_skip, f"--allow-skip-phase0 should pass when phase0 absent: {out_skip}")
 
     # 4. If phase0 measured bottleneck_exists=false, dispatch MUST BE BLOCKED even with --allow-skip-phase0
-    (phase0_dir / "metrics.json").write_text(json.dumps({"bottleneck_exists": False}), encoding="utf-8")
+    (phase0_dir / "metrics.json").write_text(json.dumps({"bottleneck_exists": False, "baseline": {"latency_ms": 100.0}}), encoding="utf-8")
     rc_nobn, out_nobn, _ = run_cmd([
         sys.executable, str(ADVANCE), "dispatch-worker", str(pilot_dir), "--allow-skip-phase0", "--dry-run"
     ])
     assert_eq(rc_nobn == 1 and "BLOCKED_PHASE0_NO_BOTTLENECK" in out_nobn, f"bottleneck_exists=false must always block method dispatch: {out_nobn}")
 
-    # 5. Once phase0 confirms bottleneck_exists=true, pilot method dispatch PASSES
+    # 4b. 1-key toy Phase-0 JSON without evidence or with decision_valid=False MUST BE BLOCKED
     (phase0_dir / "metrics.json").write_text(json.dumps({"bottleneck_exists": True}), encoding="utf-8")
+    rc_toy, out_toy, _ = run_cmd([sys.executable, str(ADVANCE), "dispatch-worker", str(pilot_dir), "--dry-run"])
+    assert_eq(rc_toy == 1 and "BLOCKED_PHASE0_NO_EVIDENCE" in out_toy, f"1-key toy phase0 must fail: {out_toy}")
+
+    (phase0_dir / "metrics.json").write_text(json.dumps({"bottleneck_exists": True, "decision_valid": False, "baseline": {"ms": 100}}), encoding="utf-8")
+    rc_inv, out_inv, _ = run_cmd([sys.executable, str(ADVANCE), "dispatch-worker", str(pilot_dir), "--dry-run"])
+    assert_eq(rc_inv == 1 and "BLOCKED_PHASE0_INVALID_RUN" in out_inv, f"invalid phase0 run must fail: {out_inv}")
+
+    # 5. Once phase0 confirms bottleneck_exists=true with real baseline evidence, pilot method dispatch PASSES
+    (phase0_dir / "metrics.json").write_text(json.dumps({"bottleneck_exists": True, "baseline": {"latency_ms": 180.0}}), encoding="utf-8")
     rc_pass, out_pass, _ = run_cmd([sys.executable, str(ADVANCE), "dispatch-worker", str(pilot_dir), "--dry-run"])
-    assert_eq(rc_pass == 0 and "DISPATCH_APPROVED_DRY_RUN" in out_pass, f"bottleneck_exists=true must unblock pilot dispatch: {out_pass}")
-    print("PASS [12/17] pilot Phase-0 bottleneck pre-gate (missing / false / true / --allow-skip-phase0)")
+    assert_eq(rc_pass == 0 and "DISPATCH_APPROVED_DRY_RUN" in out_pass, f"bottleneck_exists=true with evidence must unblock pilot dispatch: {out_pass}")
+    print("PASS [12/20] pilot Phase-0 bottleneck pre-gate (missing / false / toy / invalid / true / --allow-skip-phase0)")
 
 
 def test_code_lint_pitfalls_and_revoked_column(tmp: Path) -> None:
@@ -831,7 +934,7 @@ def test_code_lint_pitfalls_and_revoked_column(tmp: Path) -> None:
     prompt = ns["build_auditor_prompt"]("postcheck", "high", 1, "spec", None, [], [w.name for w in wls])
     assert_eq("_whitelist/ENGINEERING_PITFALLS.md" in prompt, "auditor prompt must reference _whitelist/ENGINEERING_PITFALLS.md")
 
-    # Verify record-negative writes `revoked` column defaulting to false in isolated dir
+    # Verify record-negative writes `revoked` column defaulting to false and revoke-negative updates in-place
     neg_tmp = tmp / "neg_bank"
     r_neg = tmp / "run_neg" / "pilot"
     _write_valid_route(r_neg, "neg_demo", "pilot", metrics_overrides={"kill_condition_triggered": True})
@@ -840,9 +943,17 @@ def test_code_lint_pitfalls_and_revoked_column(tmp: Path) -> None:
         "--stage", "pilot", "--reason", "test negative", "--negatives-dir", str(neg_tmp),
     ])
     assert_eq(rc_n == 0 and '"revoked": "false"' in out_n, f"record-negative must default revoked=false: {out_n}")
+    neg_id_recorded = json.loads(out_n)["negative_id"]
     idx_txt = (neg_tmp / "INDEX.md").read_text(encoding="utf-8")
     assert_eq("| revoked |" in idx_txt and "| `false` |" in idx_txt, f"INDEX.md must contain revoked column with false: {idx_txt}")
-    print("PASS [13/17] code_lint (PIT-01..03), auditor pitfalls mount, and negatives `revoked` column")
+    rc_rev, out_rev, _ = run_cmd([
+        sys.executable, str(ADVANCE), "revoke-negative", neg_id_recorded,
+        "--reason", "PIT-01 rotary_emb bug", "--negatives-dir", str(neg_tmp),
+    ])
+    assert_eq(rc_rev == 0 and '"status": "REVOKED"' in out_rev, f"revoke-negative must succeed: {out_rev}")
+    idx_after = (neg_tmp / "INDEX.md").read_text(encoding="utf-8")
+    assert_eq(idx_after.count(f"| `{neg_id_recorded}` |") == 1 and "| `true` |" in idx_after, f"revoke-negative must update in-place without duplication: {idx_after}")
+    print("PASS [13/20] code_lint (PIT-01..03), auditor pitfalls mount, and negatives `revoked` + `revoke-negative`")
 
 
 def test_strategist_carbon_high_default() -> None:
@@ -919,7 +1030,7 @@ def test_strategist_carbon_high_default() -> None:
     spec_schema = json.loads((BRIDGE_DIR / "schemas" / "opus_spec_review.schema.json").read_text(encoding="utf-8"))
     schema_errs = g_ns["validate_against_schema"]({"gate": "spec_fairness", "decision": "INVALID"}, spec_schema)
     assert_eq(len(schema_errs) > 0, "schema validator must catch missing fields and invalid enum")
-    print("PASS [14/17] FMC v1.0 model defaults (Carbon-high + GPT-6.3 Astra Max worker/auditor + Claude Code CLI Opus 5.6 High gatekeeper)")
+    print("PASS [14/20] FMC v2.0 model defaults (Carbon-high + GPT-6.3 Astra Max worker/auditor + Claude Code CLI Opus 5.6 High gatekeeper)")
 
 
 def test_stage1d_scoop_check_gate(tmp: Path) -> None:
@@ -1249,7 +1360,14 @@ def test_stage1d_scoop_check_gate(tmp: Path) -> None:
     rc_r1m, out_r1m, _ = run_cmd([sys.executable, str(ADVANCE), "dispatch-worker", str(r1_dir), "--dry-run"])
     assert_eq(rc_r1m == 1 and "BLOCKED_MISSING_SCOOP_CHECK" in out_r1m, f"new run round1 missing scoop_check must block: {out_r1m}")
 
-    print("PASS [15/17] Stage 1D scoop_check guard & dispatch-worker gate (calibration, anti-rubber-stamp, M2 staleness, legacy compat)")
+    # Future checked_utc in scoop_check -> FAIL
+    fut_ts = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    fut_sc = sc_dir / "future_scoop.json"
+    fut_sc.write_text(json.dumps(_make_scoop_payload("FutureDemo", verdict="CLEAR", checked_utc=fut_ts), indent=2), encoding="utf-8")
+    rc_ft, out_ft, _ = run_cmd([sys.executable, str(GUARD), "--mode", "scoop_check", str(fut_sc)])
+    assert_eq(rc_ft == 1 and "BLOCKED_SCOOP_FUTURE_TIMESTAMP" in out_ft, f"future timestamp must fail: {out_ft}")
+
+    print("PASS [15/20] Stage 1D scoop_check guard & dispatch-worker gate (calibration, anti-rubber-stamp, future-ts, M2 staleness)")
 
 
 def test_verified_papers_dedup_and_registration(tmp: Path) -> None:
@@ -1352,7 +1470,7 @@ def test_verified_papers_dedup_and_registration(tmp: Path) -> None:
 
     # Ensure zero mutation to real repo VERIFIED_PAPERS.md
     assert_eq(sha256_file(real_ledger) == real_sha_before, "real VERIFIED_PAPERS.md must remain untouched by self tests!")
-    print("PASS [16/17] VERIFIED_PAPERS.md dedup (arXiv/GitHub/title, scope=all|gpu_only) & idempotent init registration")
+    print("PASS [16/20] VERIFIED_PAPERS.md dedup (arXiv/GitHub/title, scope=all|gpu_only) & idempotent init registration")
 
 
 def test_macro_first_and_minimal_design_gates(tmp: Path) -> None:
@@ -1421,6 +1539,7 @@ def test_macro_first_and_minimal_design_gates(tmp: Path) -> None:
                 "problem_meaningful_important_practical": True,
                 "minimal_effective_design": False,
                 "related_work_simple_adaptation_ruled_out": True,
+                "track_metric_fit": True,
                 "simpler_intuitive_alternative": "Simple sliding-window filter with 1 threshold",
                 "over_engineering_flags": ["M2 auxiliary router unnecessary"],
                 "macro_verdict_summary": "Over-engineered despite clean ablations.",
@@ -1428,7 +1547,7 @@ def test_macro_first_and_minimal_design_gates(tmp: Path) -> None:
             "academic_bar_check": {"passes_method_bar": True},
         },
         "r1_to_r2",
-        "server_gpu_only",
+        "server_and_jetson",
     )
     assert_eq(
         fixed_r2 and r2_v["decision"] == "REVISE" and r2_v["academic_bar_check"]["passes_method_bar"] is False,
@@ -1445,6 +1564,7 @@ def test_macro_first_and_minimal_design_gates(tmp: Path) -> None:
                 "problem_meaningful_important_practical": False,
                 "minimal_effective_design": True,
                 "related_work_simple_adaptation_ruled_out": True,
+                "track_metric_fit": True,
                 "simpler_intuitive_alternative": "None",
                 "over_engineering_flags": [],
                 "macro_verdict_summary": "Problem is artificial.",
@@ -1452,7 +1572,7 @@ def test_macro_first_and_minimal_design_gates(tmp: Path) -> None:
             "academic_bar_check": {"passes_method_bar": True},
         },
         "final_triage",
-        "server_gpu_only",
+        "server_and_jetson",
     )
     assert_eq(
         fixed_ft and ft_v["decision"] == "DISCARD" and ft_v["target_tier"] == "Discard",
@@ -1527,7 +1647,388 @@ def test_macro_first_and_minimal_design_gates(tmp: Path) -> None:
     sc_ok.write_text(json.dumps(p_ok, indent=2), encoding="utf-8")
     rc_so, out_so, _ = run_cmd([sys.executable, str(GUARD), "--mode", "scoop_check", str(sc_ok)])
     assert_eq(rc_so == 0 and '"simple_adaptation_barriers_count": 1' in out_so, f"valid simple_adaptation_barriers must pass: {out_so}")
-    print("PASS [17/17] Macro-First & Minimal Effective Design gates (Stage 1C, scoop_check, r1_to_r2/final_triage, init propagation)")
+    print("PASS [17/20] Macro-First & Minimal Effective Design gates (Stage 1C, scoop_check, r1_to_r2/final_triage, init propagation)")
+
+
+def test_real_counterexamples_guards(tmp: Path) -> None:
+    """Real empirical counterexamples from December runs verified by Codex 6.3 Max & Claude Opus 5.6."""
+    # 1. MEM1 INVALID_RUN, ReasoningBank INSUFFICIENT_EVIDENCE, FluxMem decision_valid=False
+    base_run = tmp / "ce_run"
+    base_run.mkdir(parents=True, exist_ok=True)
+    (base_run / "STATE.md").write_text("# State\n- **Target Track**: `MobiCom`\n", encoding="utf-8")
+
+    for label, ov in (
+        ("mem1_invalid", {"status": "INVALID_RUN"}),
+        ("rb_insuff", {"verdict_status": "INSUFFICIENT_EVIDENCE"}),
+        ("flux_invalid", {"decision_valid": False, "status": "INCOMPLETE_NO_ADVANCE"}),
+        ("ineligible", {"eligible_for_promotion": False}),
+    ):
+        rd = base_run / "round1" / f"route_{label}"
+        _write_valid_route(rd, "ce_run", f"route_{label}", metrics_overrides=ov)
+        rc, out, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", str(rd)])
+        assert_eq(rc == 1, f"{label} must FAIL route guard: {out}")
+
+    # FluxMem decision_valid=False must also be blocked from record-negative
+    rc_fn, out_fn, _ = run_cmd([
+        sys.executable, str(ADVANCE), "record-negative", str(base_run), str(base_run / "round1" / "route_flux_invalid"),
+        "--negatives-dir", str(tmp / "ce_neg"),
+    ])
+    assert_eq(rc_fn == 1 and "BLOCKED_INVALID_RUN_NEGATIVE" in out_fn, f"FluxMem decision_valid=False must block record-negative: {out_fn}")
+
+    # Unaudited route with metrics.json must be blocked from record-negative
+    r_unaud = base_run / "round1" / "route_unaud"
+    _write_valid_route(r_unaud, "ce_run", "route_unaud", metrics_overrides={"kill_condition_triggered": True})
+    (r_unaud / ".bridge" / "audit_index.json").unlink()
+    rc_un, out_un, _ = run_cmd([
+        sys.executable, str(ADVANCE), "record-negative", str(base_run), str(r_unaud),
+        "--negatives-dir", str(tmp / "ce_neg"),
+    ])
+    assert_eq(rc_un == 1 and "BLOCKED_UNVERIFIED_NEGATIVE" in out_un, f"unaudited negative must be blocked: {out_un}")
+
+    # 2. Relative +-10% iso-budget (0.10 vs 0.18 = +80% MUST FAIL even with iso_budget_comparison=False)
+    #    and "memory_mb" must NOT false-trigger accuracy delta matcher ("em" substring bug!)
+    r_rel = base_run / "round1" / "route_rel_budget"
+    _write_valid_route(r_rel, "ce_run", "route_rel_budget", metrics_overrides={
+        "kv_bytes_read_frac": {"baseline": 0.10, "method": 0.18},
+        "iso_budget_comparison": False,
+        "delta_summary": {"task_success_pp": 5.0},
+    })
+    rc_rel, out_rel, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", str(r_rel)])
+    assert_eq(rc_rel == 1 and "relative diff=80.0%" in out_rel, f"0.10 vs 0.18 (+80%) must fail relative iso-budget: {out_rel}")
+
+    r_memkey = base_run / "round1" / "route_memkey"
+    _write_valid_route(r_memkey, "ce_run", "route_memkey", metrics_overrides={
+        "kv_bytes_read_frac": {"baseline": 0.10, "method": 0.18},
+        "delta_summary": {"memory_mb": -120.0, "latency_reduction_pct": 25.0},
+    })
+    rc_mk, out_mk, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", str(r_memkey)])
+    assert_eq(rc_mk == 0, f"'memory_mb' must NOT false-match 'em' accuracy regex: {out_mk}")
+
+    # 3. NightLoRA: stale REJECT postcheck (old SHA) + fresh PASS kill_check (current SHA) -> picks kill_check and PASSES
+    r_nl = base_run / "round1" / "route_nightlora"
+    _write_valid_route(r_nl, "ce_run", "route_nightlora", post_verdict="AUDIT_REJECT", metrics_overrides={"kill_condition_triggered": True})
+    nl_m_sha = sha256_file(r_nl / "metrics.json")
+    nl_spec_sha = sha256_file(r_nl / "task_spec.md")
+    kc_rep = r_nl / ".bridge" / "audit_report_kill_check_r1.json"
+    kc_rep.write_text(json.dumps({
+        "verdict": "AUDIT_PASS", "phase": "kill_check", "reasoning_effort": "max",
+        "summary": "verified kill", "checked_artifacts": ["metrics.json"], "p0_blockers": [], "p1_suggestions": [],
+        "_binding": {"spec_sha256": nl_spec_sha, "effort": "max", "artifact_hashes": {"metrics.json": nl_m_sha}},
+    }), encoding="utf-8")
+    nl_idx_p = r_nl / ".bridge" / "audit_index.json"
+    nl_idx = json.loads(nl_idx_p.read_text(encoding="utf-8"))
+    nl_idx["phases"]["postcheck"]["artifact_hashes"] = {"metrics.json": "0" * 64}
+    nl_idx["phases"]["kill_check"] = {
+        "latest_round": 1, "max_rounds": 1, "verdict": "AUDIT_PASS", "effort": "max",
+        "spec_sha256": nl_spec_sha, "artifact_hashes": {"metrics.json": nl_m_sha},
+        "report_file": str(kc_rep), "tiebreak_required": False,
+    }
+    nl_idx_p.write_text(json.dumps(nl_idx, indent=2), encoding="utf-8")
+    rc_nl, out_nl, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", str(r_nl)])
+    assert_eq(rc_nl == 0 and '"audit_phase": "kill_check"' in out_nl, f"NightLoRA fresh kill_check must beat stale postcheck: {out_nl}")
+
+    # 4. PlugMem: stale failed smoke job must NOT poison newer valid full job
+    r_pm = base_run / "round1" / "route_plugmem"
+    r_pm.mkdir(parents=True)
+    pm_py = r_pm / "run_full.py"
+    pm_py.write_text("print('full')\n", encoding="utf-8")
+    pm_sha = sha256_file(pm_py)
+    _write_valid_route(r_pm, "ce_run", "route_plugmem", metrics_overrides={"code_sha256": {"run_full.py": pm_sha}})
+    (r_pm / ".bridge" / "remote_job_smoke_20261201.json").write_text(json.dumps({
+        "job_id": "smoke_1", "job_name": "smoke", "status": "failed", "submitted_utc": "2026-12-01T00:00:00Z",
+        "bound_files": {"run_full.py": "a" * 64}, "provenance_status": "PROVENANCE_MISMATCH",
+    }), encoding="utf-8")
+    (r_pm / ".bridge" / "remote_job_full_20261202.json").write_text(json.dumps({
+        "job_id": "full_2", "job_name": "full", "status": "completed", "submitted_utc": "2026-12-02T00:00:00Z",
+        "bound_files": {"run_full.py": pm_sha}, "remote_code_hashes": {"run_full.py": pm_sha}, "provenance_status": "OK",
+    }), encoding="utf-8")
+    rc_pm, out_pm, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", "--require-provenance", str(r_pm)])
+    assert_eq(rc_pm == 0 and "GUARD_PASS" in out_pm, f"PlugMem stale smoke must not fail newer valid full job: {out_pm}")
+
+    # 5. UbiComp trace-only route without KV fields PASSES; TRACK_MISMATCH caught!
+    ub_run = tmp / "ub_run"
+    ub_run.mkdir(parents=True, exist_ok=True)
+    (ub_run / "STATE.md").write_text("# State\n- **Target Track**: `UbiComp`\n", encoding="utf-8")
+    r_ub = ub_run / "round1" / "route_ub"
+    _write_valid_route(r_ub, "ub_run", "route_ub", metrics_overrides={
+        "track": "UbiComp",
+        "measurement_mode": "offline_trace",
+        "latency_source": "offline_trace_measured",
+        "iso_budget_axis": "confirmation_prompts_per_day",
+        "delta_summary": {"user_turns_saved_pct": 42.0},
+    })
+    # Explicitly strip kv_bytes_read_frac from metrics.json and re-hash postcheck
+    ub_mp = r_ub / "metrics.json"
+    ub_m = json.loads(ub_mp.read_text(encoding="utf-8"))
+    ub_m.pop("kv_bytes_read_frac", None)
+    ub_m["baseline"].pop("kv_bytes_read_frac", None)
+    ub_m["method"].pop("kv_bytes_read_frac", None)
+    ub_mp.write_text(json.dumps(ub_m, indent=2), encoding="utf-8")
+    ub_m_sha = sha256_file(ub_mp)
+    ub_idx_p = r_ub / ".bridge" / "audit_index.json"
+    ub_idx = json.loads(ub_idx_p.read_text(encoding="utf-8"))
+    ub_idx["phases"]["postcheck"]["artifact_hashes"]["metrics.json"] = ub_m_sha
+    ub_idx_p.write_text(json.dumps(ub_idx, indent=2), encoding="utf-8")
+    rc_ub, out_ub, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", str(r_ub)])
+    assert_eq(rc_ub == 0, f"UbiComp offline_trace without KV fields must PASS: {out_ub}")
+
+    ub_m["track"] = "MobiCom"
+    ub_mp.write_text(json.dumps(ub_m, indent=2), encoding="utf-8")
+    rc_tm, out_tm, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", str(r_ub)])
+    assert_eq(rc_tm == 1 and "TRACK_MISMATCH" in out_tm, f"track mismatch vs STATE.md must fail: {out_tm}")
+
+    # 6. pilot/phase0 route passes without Stage B task_level_metric, but CANNOT promote checkpoint!
+    p0_rd = base_run / "pilot" / "phase0"
+    _write_valid_route(p0_rd, "ce_run", "phase0", metrics_overrides={"task_level_metric_included": False})
+    rc_p0r, out_p0r, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", str(p0_rd)])
+    assert_eq(rc_p0r == 0 and '"is_phase0": true' in out_p0r, f"pilot/phase0 route must pass without Stage B task metric: {out_p0r}")
+
+    p0_cp = base_run / "pilot" / "CHECKPOINT.md"
+    p0_cp.write_text(
+        "# Pilot Checkpoint\n"
+        "> 严禁使用“碾压 / 秒杀”等夸大营销词。\n\n"
+        + ("Objective factual Phase-0 bottleneck measurement summary without hype. " * 6) + "\n",
+        encoding="utf-8",
+    )
+    rc_p0cp, out_p0cp, _ = run_cmd([
+        sys.executable, str(GUARD), "--mode", "checkpoint", str(p0_cp), "--route-dir", str(p0_rd), "--intent", "promote",
+    ])
+    assert_eq(rc_p0cp == 1 and "phase0 bottleneck probe cannot promote" in out_p0cp and "hype-word lint" not in out_p0cp,
+              f"phase0 must not promote AND blockquote hype text must not self-block: {out_p0cp}")
+
+    # 7. Same-route held-out reuse blocked on modified spec, allowed on paired eval_batch_id, corrupt ledger = ERROR
+    tl_p = base_run / "trace_ledger.json"
+    r_hl = base_run / "round1" / "route_hl"
+    _write_valid_route(r_hl, "ce_run", "route_hl", metrics_overrides={"evaluated_trace_ids": ["h1", "h2"]})
+    tl_p.write_text("{corrupt json", encoding="utf-8")
+    rc_cor, out_cor, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", "--trace-ledger", str(tl_p), str(r_hl)])
+    assert_eq(rc_cor == 1 and "corrupt trace ledger" in out_cor, f"corrupt trace ledger must be ERROR: {out_cor}")
+
+    tl_p.write_text(json.dumps({
+        "consumed_heldout_ids": ["h1", "h2"],
+        "rounds": [{"route_id": "route_hl", "spec_sha256": "old_different_spec_sha", "heldout_ids": ["h1", "h2"]}],
+    }), encoding="utf-8")
+    rc_sr, out_sr, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", "--trace-ledger", str(tl_p), str(r_hl)])
+    assert_eq(rc_sr == 1 and "held-out test reuse" in out_sr, f"same-route held-out reuse with changed spec must fail: {out_sr}")
+
+    # Paired eval_batch_id passes
+    tl_p.write_text(json.dumps({
+        "consumed_heldout_ids": ["h1", "h2"],
+        "rounds": [{"route_id": "route_other", "eval_batch_id": "ablation_v1", "heldout_ids": ["h1", "h2"]}],
+    }), encoding="utf-8")
+    _write_valid_route(r_hl, "ce_run", "route_hl", metrics_overrides={"evaluated_trace_ids": ["h1", "h2"], "eval_batch_id": "ablation_v1"})
+    rc_pb, out_pb, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", "--trace-ledger", str(tl_p), str(r_hl)])
+    assert_eq(rc_pb == 0, f"paired eval_batch_id ablation must pass: {out_pb}")
+
+    # 8. Harness-authoritative effort check + run.log hash binding + find_run_root hijack + auto code_lint in dispatch-worker
+    r_ef = base_run / "round1" / "route_effort"
+    _write_valid_route(r_ef, "ce_run", "route_effort")
+    ef_post = r_ef / ".bridge" / "audit_report_postcheck_r1.json"
+    ef_pobj = json.loads(ef_post.read_text(encoding="utf-8"))
+    ef_pobj["reasoning_effort"] = "max"  # model self-claims max
+    ef_post.write_text(json.dumps(ef_pobj), encoding="utf-8")
+    ef_idx_p = r_ef / ".bridge" / "audit_index.json"
+    ef_idx = json.loads(ef_idx_p.read_text(encoding="utf-8"))
+    ef_idx["phases"]["postcheck"]["effort"] = "medium"  # harness recorded medium!
+    ef_idx["phases"]["postcheck"]["artifact_hashes"]["run.log"] = sha256_file(r_ef / "run.log")
+    ef_idx_p.write_text(json.dumps(ef_idx, indent=2), encoding="utf-8")
+    rc_ef, out_ef, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", "--require-xhigh", str(r_ef)])
+    assert_eq(rc_ef == 1 and "harness-recorded effort='medium'" in out_ef, f"harness-recorded medium effort must override self-report: {out_ef}")
+
+    (r_ef / "run.log").write_text("tampered log\n", encoding="utf-8")
+    rc_log, out_log, _ = run_cmd([sys.executable, str(GUARD), "--mode", "route", str(r_ef)])
+    assert_eq(rc_log == 1 and "run.log hash mismatch" in out_log, f"tampered run.log must fail hash binding: {out_log}")
+
+    # DayNightDepthAdapt find_run_root hijack check
+    adv_mod = load_module(ADVANCE, "advance_mod")
+    (p0_rd / "trace_ledger.json").write_text("{}", encoding="utf-8")
+    assert_eq(adv_mod.find_run_root(p0_rd) == base_run.resolve(), f"stray phase0/trace_ledger.json must not hijack find_run_root")
+
+    # Automatic code_lint inside dispatch-worker
+    r_lint = base_run / "round1" / "route_lint"
+    _write_valid_route(r_lint, "ce_run", "route_lint")
+    (r_lint / "bad_pit.py").write_text("def f(m, sd):\n    m = m.to_empty(device='cuda')\n    m.load_state_dict(sd)\n", encoding="utf-8")
+    rc_dl, out_dl, _ = run_cmd([sys.executable, str(ADVANCE), "dispatch-worker", str(r_lint), "--dry-run"])
+    assert_eq(rc_dl == 1 and "BLOCKED_CODE_LINT" in out_dl, f"dispatch-worker must block PIT-01 script via code_lint: {out_dl}")
+    print("PASS [18/20] real counterexample regressions (MEM1/ReasoningBank/FluxMem/NightLoRA/PlugMem/relative-budget/UbiComp/heldout/blockquote/effort/find_run_root/code_lint)")
+
+
+def test_v2_gatekeeper_and_strategist_hardening(tmp: Path) -> None:
+    gk_ns: dict = {}
+    exec(compile((BRIDGE_DIR / "bin" / "agy-gatekeeper").read_text(encoding="utf-8"), "agy-gatekeeper", "exec"), gk_ns)
+    enforce = gk_ns["enforce_consistency"]
+
+    # 1. Zero TMC: DOWNGRADE_TMC / TMC_Level / TMC_only rejected mechanically
+    v_tmc, fx = enforce({
+        "gate": "final_triage", "decision": "DOWNGRADE_TMC", "recommended_track": "MobiCom", "target_tier": "TMC_Level",
+        "macro_paper_quality_check": {"problem_meaningful_important_practical": True, "minimal_effective_design": True,
+                                      "related_work_simple_adaptation_ruled_out": True, "track_metric_fit": True},
+        "academic_bar_check": {"passes_method_bar": True},
+    }, "final_triage", "server_and_jetson")
+    assert_eq(fx and v_tmc["decision"] == "DISCARD" and v_tmc["target_tier"] == "Discard", f"TMC verdict must become DISCARD: {v_tmc}")
+
+    # 2. PROCEED + passes_method_bar=false blocked; cross-track UbiComp/MobiCom_Level blocked; final_triage REVISE -> DISCARD
+    v_bar, fx_b = enforce({
+        "gate": "r1_to_r2", "decision": "PROCEED", "recommended_track": "MobiCom", "target_tier": "MobiCom_Level",
+        "macro_paper_quality_check": {"problem_meaningful_important_practical": True, "minimal_effective_design": True,
+                                      "related_work_simple_adaptation_ruled_out": True, "track_metric_fit": True},
+        "academic_bar_check": {"passes_method_bar": False},
+    }, "r1_to_r2", "server_and_jetson")
+    assert_eq(fx_b and v_bar["decision"] == "REVISE", f"PROCEED + passes_method_bar=false must become REVISE: {v_bar}")
+
+    v_xt, fx_x = enforce({
+        "gate": "r1_to_r2", "decision": "PROCEED", "recommended_track": "UbiComp", "target_tier": "MobiCom_Level",
+        "macro_paper_quality_check": {"problem_meaningful_important_practical": True, "minimal_effective_design": True,
+                                      "related_work_simple_adaptation_ruled_out": True, "track_metric_fit": True},
+        "academic_bar_check": {"passes_method_bar": True},
+    }, "r1_to_r2", "server_and_jetson")
+    assert_eq(fx_x and v_xt["decision"] == "REVISE", f"cross-track UbiComp/MobiCom_Level must not PROCEED: {v_xt}")
+
+    v_ftr, fx_f = enforce({
+        "gate": "final_triage", "decision": "REVISE", "recommended_track": "MobiCom", "target_tier": "MobiCom_Level",
+        "macro_paper_quality_check": {"problem_meaningful_important_practical": True, "minimal_effective_design": True,
+                                      "related_work_simple_adaptation_ruled_out": True, "track_metric_fit": True},
+        "academic_bar_check": {"passes_method_bar": True},
+    }, "final_triage", "server_and_jetson")
+    assert_eq(fx_f and v_ftr["decision"] == "DISCARD" and v_ftr["target_tier"] == "Discard", f"final_triage only allows PROCEED or DISCARD: {v_ftr}")
+
+    # 3. Stage 1C elif bug fixed: simple_adaptation_rebuttal_ok=False + needs_device/unsupported must DEFER (not stay KEEP_QUICK_FALSIFY_30M)
+    v_def, fx_d = enforce({
+        "gate": "stage1c_screen", "decision": "PROCEED",
+        "screened_ideas": [{
+            "idea_id": "ELIF1", "passes_deletion_test": True, "heuristic_or_routine_flag": False,
+            "codebook_v3_engine": "MECH", "phd_scope_fit": "core_data_collection", "mobile_design_space_ok": True,
+            "problem_significance_ok": True, "minimal_effective_design_ok": True,
+            "simple_adaptation_rebuttal_ok": False, "simple_adaptation_baseline": "Naive polling",
+            "verifiability": "needs_device", "evidence_mode": "unsupported",
+            "recommended_track": "UbiComp", "verdict": "KEEP_TOP_CANDIDATE",
+        }],
+    }, "stage1c_screen", "server_and_jetson")
+    assert_eq(fx_d and v_def["screened_ideas"][0]["verdict"] == "DEFER_NOT_SERVER_VERIFIABLE",
+              f"unsupported needs_device with unrebutted adaptation must defer (elif bug fix): {v_def}")
+
+    # 4. agy-strategist recursive schema validator & relative-path inputs_sha256 disambiguation
+    st_ns: dict = {}
+    exec(compile((BRIDGE_DIR / "bin" / "agy-strategist").read_text(encoding="utf-8"), "agy-strategist", "exec"), st_ns)
+    brain_schema = json.loads((BRIDGE_DIR / "schemas" / "strategist_brainstorm.schema.json").read_text(encoding="utf-8"))
+    errs = st_ns["validate_against_schema"]({"ideas": [{"idea_id": "X", "extra_forbidden_key": 1}], "unknown_top": True}, brain_schema)
+    assert_eq(len(errs) >= 2 and any("unexpected additional property" in e for e in errs) and any("$.ideas[0]" in e for e in errs),
+              f"recursive schema validator must catch nested/extra keys: {errs}")
+
+    d1, d2 = tmp / "r1" / "route_1", tmp / "r1" / "route_2"
+    d1.mkdir(parents=True); d2.mkdir(parents=True)
+    f1, f2 = d1 / "metrics.json", d2 / "metrics.json"
+    f1.write_text('{"a":1}', encoding="utf-8"); f2.write_text('{"a":2}', encoding="utf-8")
+    k1 = st_ns["stable_input_key"](f1, tmp / "r1", set())
+    k2 = st_ns["stable_input_key"](f2, tmp / "r1", {k1})
+    assert_eq(k1 != k2 and "route_1" in k1 and "route_2" in k2, f"inputs_sha256 keys must disambiguate same basenames: {k1}, {k2}")
+    print("PASS [19/20] agy-gatekeeper v2.0 invariants (zero TMC, passes_method_bar, cross-track, elif fix) & agy-strategist recursive validator")
+
+
+def test_v2_auditor_and_remote_job_hardening(tmp: Path) -> None:
+    # 1. codex-auditor & codex-worker use --effort (no deprecated -c model_reasoning_effort)
+    aud_src = (BRIDGE_DIR / "bin" / "codex-auditor").read_text(encoding="utf-8")
+    wrk_src = (BRIDGE_DIR / "bin" / "codex-worker").read_text(encoding="utf-8")
+    assert_eq("model_reasoning_effort" not in aud_src and '"--effort"' in aud_src, "codex-auditor must use --effort")
+    assert_eq("model_reasoning_effort" not in wrk_src and '"--effort"' in wrk_src, "codex-worker must use --effort")
+
+    aud_ns: dict = {}
+    exec(compile(aud_src, str(BRIDGE_DIR / "bin" / "codex-auditor"), "exec"), aud_ns)
+
+    # 2. Pre-invocation tiebreak deadlock guard exits 3 BEFORE calling Codex!
+    dead_dir = tmp / "deadlock_route"
+    dead_dir.mkdir(parents=True)
+    dead_spec = dead_dir / "task_spec.md"
+    dead_spec.write_text("# Spec\n", encoding="utf-8")
+    (dead_dir / ".bridge").mkdir()
+    (dead_dir / ".bridge" / "audit_index.json").write_text(json.dumps({
+        "phases": {
+            "precheck": {
+                "latest_round": 2, "max_rounds": 2, "verdict": "AUDIT_REJECT",
+                "tiebreak_required": True, "spec_sha256": sha256_file(dead_spec),
+            }
+        }
+    }), encoding="utf-8")
+    rc_dl, _, err_dl = run_cmd([
+        sys.executable, str(BRIDGE_DIR / "bin" / "codex-auditor"),
+        str(dead_dir), "--task-file", str(dead_spec), "--phase", "precheck",
+    ])
+    assert_eq(rc_dl == 3 and "BLOCKED_TIEBREAK_REQUIRED" in err_dl, f"exhausted precheck must exit 3 before calling Codex: rc={rc_dl}, err={err_dl}")
+
+    # 3. Snapshot symlink escape exclusion + worker_last_message exclusion + command-only isolation parser
+    outside_secret = tmp / "outside_secret.txt"
+    outside_secret.write_text("SECRET", encoding="utf-8")
+    sym_dir = tmp / "sym_route"
+    sym_dir.mkdir()
+    (sym_dir / "task_spec.md").write_text("# Spec\n", encoding="utf-8")
+    (sym_dir / "escape_link.txt").symlink_to(outside_secret)
+    (sym_dir / ".bridge").mkdir()
+    (sym_dir / ".bridge" / "worker_last_message.md").write_text("Worker commentary\n", encoding="utf-8")
+    snap = aud_ns["build_snapshot"](sym_dir, sym_dir / "task_spec.md", [])
+    try:
+        assert_eq(not (snap / "escape_link.txt").exists(), "out-of-tree symlink must be pruned from auditor snapshot")
+        assert_eq(not (snap / ".bridge" / "worker_last_message.md").exists(), "worker_last_message must be excluded from snapshot")
+    finally:
+        import shutil
+        shutil.rmtree(snap.parent, ignore_errors=True)
+
+    # Command-only isolation check: stdout mentioning /Users/foo must NOT trigger violation, command cat /Users/foo MUST!
+    ev_clean = tmp / "ev_clean.jsonl"
+    ev_clean.write_text(json.dumps({
+        "type": "item.completed",
+        "item": {"type": "command_execution", "command": "cat metrics.json", "aggregated_output": "path=/Users/fangmumu/secret"},
+    }) + "\n", encoding="utf-8")
+    _, viol_clean = aud_ns["parse_usage_and_isolation"](ev_clean.read_text(encoding="utf-8"), Path("/tmp/snap"))
+    assert_eq(viol_clean == [], f"file stdout echo must not trigger isolation violation: {viol_clean}")
+
+    ev_bad = tmp / "ev_bad.jsonl"
+    ev_bad.write_text(json.dumps({
+        "type": "item.completed",
+        "item": {"type": "command_execution", "command": "cat /Users/fangmumu/other_route/metrics.json", "aggregated_output": ""},
+    }) + "\n", encoding="utf-8")
+    _, viol_bad = aud_ns["parse_usage_and_isolation"](ev_bad.read_text(encoding="utf-8"), Path("/tmp/snap"))
+    assert_eq(len(viol_bad) == 1, f"actual out-of-snapshot command must trigger isolation violation: {viol_bad}")
+
+    # 4. remote_job.py: mandatory --bind-files, Jetson >2.5h approval gate, server GPU autonomous, pre-flight SHA check
+    rj_script = ROOT_DIR / "scripts" / "remote_job.py"
+    dummy_py = tmp / "exp_rj.py"
+    dummy_py.write_text("print('ok')\n", encoding="utf-8")
+
+    rc_ub, out_ub, _ = run_cmd([
+        sys.executable, str(rj_script), "submit", "--host", "cityu_2", "--remote-dir", "/tmp/r",
+        "--cmd", "python3 exp_rj.py", "--job-name", "t", "--state-dir", str(tmp / "rj_st"), "--dry-run",
+    ])
+    assert_eq(rc_ub == 2 and "BLOCKED_MISSING_BIND_FILES" in out_ub, f"missing --bind-files must block submit: {out_ub}")
+
+    rc_jblk, out_jblk, _ = run_cmd([
+        sys.executable, str(rj_script), "submit", "--host", "jetson-orin", "--target-device", "jetson",
+        "--estimated-hours", "3.0", "--remote-dir", "/tmp/r", "--cmd", "python3 exp_rj.py",
+        "--job-name", "j1", "--state-dir", str(tmp / "rj_st"), "--bind-files", str(dummy_py), "--dry-run",
+    ])
+    assert_eq(rc_jblk == 2 and "BLOCKED_JETSON_APPROVAL_REQUIRED" in out_jblk, f"Jetson >2.5h without approval must block: {out_jblk}")
+
+    rc_jok, out_jok, _ = run_cmd([
+        sys.executable, str(rj_script), "submit", "--host", "jetson-orin", "--target-device", "jetson",
+        "--estimated-hours", "3.0", "--user-approved", "--remote-dir", "/tmp/r", "--cmd", "python3 exp_rj.py",
+        "--job-name", "j1", "--state-dir", str(tmp / "rj_st"), "--bind-files", str(dummy_py), "--dry-run",
+    ])
+    assert_eq(rc_jok == 0 and "PROVENANCE_PREFLIGHT_MISMATCH" in out_jok and "exit 127" in out_jok,
+              f"approved Jetson dry-run must include preflight SHA & cd guard: {out_jok}")
+
+    rc_srv, out_srv, _ = run_cmd([
+        sys.executable, str(rj_script), "submit", "--host", "cityu_2", "--target-device", "server_gpu",
+        "--estimated-hours", "10.0", "--remote-dir", "/tmp/r", "--cmd", "python3 exp_rj.py",
+        "--job-name", "s1", "--state-dir", str(tmp / "rj_st"), "--bind-files", str(dummy_py), "--dry-run",
+    ])
+    assert_eq(rc_srv == 0 and "APPROVED_DRY_RUN" in out_srv, f"server GPU >2.5h must run autonomously without approval: {out_srv}")
+
+    # 5. advance_stage.py blocks final_triage on pilot stage
+    rc_fg, out_fg, _ = run_cmd([
+        sys.executable, str(ADVANCE), "run-gatekeeper", str(tmp), "--gate", "final_triage",
+        "--stage", "pilot", "--checkpoint", "pilot/CHECKPOINT.md", "--dry-run",
+    ])
+    assert_eq(rc_fg == 1 and "BLOCKED_INVALID_GATE_STAGE" in out_fg, f"final_triage on pilot must be blocked: {out_fg}")
+    print("PASS [20/20] codex-auditor tiebreak/symlink/command-isolation & remote_job.py bind-files/Jetson>2.5h gate")
 
 
 def main() -> int:
@@ -1547,7 +2048,10 @@ def main() -> int:
         test_stage1d_scoop_check_gate(tmp)
         test_verified_papers_dedup_and_registration(tmp)
         test_macro_first_and_minimal_design_gates(tmp)
-    print("\nALL 17/17 REGRESSION TESTS PASSED.")
+        test_real_counterexamples_guards(tmp)
+        test_v2_gatekeeper_and_strategist_hardening(tmp)
+        test_v2_auditor_and_remote_job_hardening(tmp)
+    print("\nALL 20/20 REGRESSION TESTS PASSED.")
     return 0
 
 

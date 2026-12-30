@@ -26,21 +26,19 @@
     },
     "decision": {
       "type": "string",
-      "enum": ["PROCEED", "REVISE", "PIVOT", "DOWNGRADE_TMC", "DISCARD"]
+      "enum": ["PROCEED", "REVISE", "PIVOT", "DISCARD"]
     },
     "recommended_track": {
       "type": "string",
       "enum": [
         "UbiComp",
         "MobiCom",
-        "TMC_from_UbiComp",
-        "TMC_from_MobiCom",
         "Discard"
       ]
     },
     "target_tier": {
       "type": "string",
-      "enum": ["UbiComp_Level", "MobiCom_Level", "TMC_Level", "Discard"]
+      "enum": ["UbiComp_Level", "MobiCom_Level", "Discard"]
     },
     "confidence": {
       "type": "string",
@@ -56,6 +54,7 @@
         "problem_meaningful_important_practical",
         "minimal_effective_design",
         "related_work_simple_adaptation_ruled_out",
+        "track_metric_fit",
         "simpler_intuitive_alternative",
         "over_engineering_flags",
         "macro_verdict_summary"
@@ -68,6 +67,9 @@
           "type": "boolean"
         },
         "related_work_simple_adaptation_ruled_out": {
+          "type": "boolean"
+        },
+        "track_metric_fit": {
           "type": "boolean"
         },
         "simpler_intuitive_alternative": {
